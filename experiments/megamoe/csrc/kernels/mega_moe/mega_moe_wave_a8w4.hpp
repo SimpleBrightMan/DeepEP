@@ -273,7 +273,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextAiv
         }
         cursor.tileCount = GetMGroupCountForRows(rows, GMM1_TILE_M) * gmm1N;
         cursor.nextTile = (job.jobIndex + job.totalJobs - cursor.startBlockIdx) % job.totalJobs;
-        cursor.startBlockIdx = (cursor.startBlockIdx + cursor.tileCount) % job.totalJobs;
+        cursor.startBlockIdx = (cursor.startBlockIdx + cursor.tileCount + 1U) % job.totalJobs;
         if (cursor.nextTile < cursor.tileCount) {
             return true;
         }
@@ -390,7 +390,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextGmm
         const uint32_t tiles = GetMGroupCountForRows(rows, GMM1_TILE_M) * nTiles;
         const bool owns = GetGmmFirstOwnedTile(job.jobIndex, job.totalJobs, cursor.startBlockIdx,
                                                GMM2_REVERSE_BLOCKS) < tiles;
-        cursor.startBlockIdx = (cursor.startBlockIdx + tiles) % job.totalJobs;
+        cursor.startBlockIdx = (cursor.startBlockIdx + tiles + 1U) % job.totalJobs;
         if (owns) return true;
     }
     return false;
@@ -533,6 +533,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm2
                                                    GMM2_REVERSE_BLOCKS) < tiles;
             this->template RunGmm2CombineForExpert<FuseGateUp>(gmm2ExpertContext, slice, gmm2AddrInfo, startBlockIdx,
                                                                gmm2WaveContext_, GMM2_REVERSE_BLOCKS);
+            startBlockIdx = (startBlockIdx + 1U) % job.totalJobs;
             if constexpr (g_coreType == AIC) {
                 if (owns) {
                     // FULL 排在本 slice 的全部 FIX 后、下一个 slice 的输出前；不排空到 Scalar。
@@ -609,6 +610,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunNext
         timer_.SetWave(static_cast<int64_t>(waveId));
         RunGmm1ActivationForExpert(gmm1ExpertContext, slice, gmm1AddrInfo, startBlockIdx, readySequence,
                                    tilesPerMGroup);
+        startBlockIdx = (startBlockIdx + 1U) % gmmExecutionConfig_.blockJob.totalJobs;
     }
 }
 
