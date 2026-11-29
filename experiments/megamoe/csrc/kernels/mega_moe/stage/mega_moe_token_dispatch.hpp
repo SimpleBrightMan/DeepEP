@@ -64,11 +64,22 @@ struct ExpertDispatchCoreRange {
     uint32_t localExpertRowEnd;
 };
 
+struct DedupPublishEntry {
+    uint32_t sourceToken;
+    uint32_t row;
+    uint16_t topkSlot;
+    uint16_t writeFirstRow;
+};
+
 // 行槽/credit跨专家owner范围存活；真正完成后才能发布ready，三类任务的常驻UB互不覆盖。
 struct DispatchCopyProgress {
+    static constexpr uint32_t MAX_CACHED_DEDUP_PUBLISH_ROWS = 32U;
     uint32_t issuedRows = 0U;
     int32_t pendingRow = -1;
     int64_t pendingDedupWeightSourceToken = -1;
+    DedupPublishEntry publishEntries[MAX_CACHED_DEDUP_PUBLISH_ROWS]{};
+    uint32_t publishCount = 0U;
+    bool publishOverflow = false;
 };
 
 // 一次只保留一个待发布owner范围；槽号跨任务递增，不能在yield时重置或消费empty事件。
@@ -135,13 +146,32 @@ __aicore__ inline int32_t FindExistingDedupRow(const Params& params, int32_t sou
     return ReadGmByPassDCache(firstRows + GetDedupSourceTokenIndex(params, sourceRank, tokenIndex));
 }
 
-__aicore__ inline void PublishDedupRouteRows(const Params& params, uint32_t globalRowBegin, uint32_t globalRowEnd)
+__aicore__ inline void PublishDedupRouteRows(const Params& params, uint32_t globalRowBegin, uint32_t globalRowEnd,
+                                             DispatchCopyProgress* progress = nullptr)
 {
     if (params.workspaceInfo.dedupRouteRowPtr == nullptr || globalRowBegin >= globalRowEnd) {
+        if (progress != nullptr) {
+            progress->publishCount = 0U;
+            progress->publishOverflow = false;
+        }
         return;
     }
     __gm__ int32_t* routeRecords = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.dedupRouteRowPtr);
     __gm__ int32_t* firstRows = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.dedupFirstRowPtr);
+    if (progress != nullptr && !progress->publishOverflow) {
+        for (uint32_t i = 0U; i < progress->publishCount; ++i) {
+            const auto& entry = progress->publishEntries[i];
+            uint64_t sourceToken = static_cast<uint64_t>(entry.sourceToken);
+            WriteGmByPassDCache(routeRecords + sourceToken * DEDUP_ROUTE_STRIDE_WORDS + entry.topkSlot,
+                                static_cast<int32_t>(entry.row));
+            if (entry.writeFirstRow != 0U) {
+                WriteGmByPassDCache(firstRows + sourceToken, static_cast<int32_t>(entry.row));
+            }
+        }
+        progress->publishCount = 0U;
+        progress->publishOverflow = false;
+        return;
+    }
     __gm__ int32_t* metaBase = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr);
     for (uint32_t row = globalRowBegin; row < globalRowEnd; ++row) {
         __gm__ int32_t* record = metaBase + static_cast<uint64_t>(row) * META_INFO_SIZE;
@@ -152,6 +182,10 @@ __aicore__ inline void PublishDedupRouteRows(const Params& params, uint32_t glob
         WriteGmByPassDCache(routeRecords + sourceToken * DEDUP_ROUTE_STRIDE_WORDS + topkSlot,
                             static_cast<int32_t>(row));
         WriteGmByPassDCache(firstRows + sourceToken, static_cast<int32_t>(row));
+    }
+    if (progress != nullptr) {
+        progress->publishCount = 0U;
+        progress->publishOverflow = false;
     }
 }
 
@@ -300,6 +334,19 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
                     context, params, scratch, issueBufferIdx, topkIndex, remoteRankIdx, rowDstOffset + issueIdx,
                     winRankAddr[remoteRankIdx], remoteRankGlobalTensor);
         }
+        if (UseDeduplicatedRoutes(params.tilingData)) {
+            if (progress.publishCount < DispatchCopyProgress::MAX_CACHED_DEDUP_PUBLISH_ROWS) {
+                int32_t decodedTopk = DecodeTopkIndex(topkIndex);
+                int32_t tokIdx = decodedTopk / static_cast<int32_t>(params.tilingData->topK);
+                uint16_t slot = static_cast<uint16_t>(decodedTopk % static_cast<int32_t>(params.tilingData->topK));
+                progress.publishEntries[progress.publishCount++] = {
+                    static_cast<uint32_t>(GetDedupSourceTokenIndex(params, remoteRankIdx, tokIdx)),
+                    static_cast<uint32_t>(rowDstOffset + issueIdx), slot,
+                    static_cast<uint16_t>(nextDedupWeightSourceToken >= 0 ? 1U : 0U)};
+            } else {
+                progress.publishOverflow = true;
+            }
+        }
         if (progress.pendingRow >= 0) {
             StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
                 context, params, scratch, (progress.issuedRows - 1U) % bufferCount, progress.pendingRow,
@@ -367,7 +414,8 @@ __aicore__ inline void RetireDispatchReady(const MoeSyncWorkspaceLayout& syncLay
     WaitFlag<HardEvent::MTE3_S>(static_cast<TEventID>(Aiv1AsyncEvents::DispatchDone));
     if (UseDeduplicatedRoutes(params.tilingData)) {
         PublishDedupRouteRows(params, state.completed.expertGlobalRowBegin + state.completed.localExpertRowBegin,
-                              state.completed.expertGlobalRowBegin + state.completed.localExpertRowEnd);
+                              state.completed.expertGlobalRowBegin + state.completed.localExpertRowEnd,
+                              &state.progress);
     }
     PublishGmm1TileReady(syncLayout, params, state.expertIdx, static_cast<int32_t>(PipelineTileM),
                         static_cast<int32_t>(state.completed.localExpertRowBegin),
@@ -425,7 +473,7 @@ __aicore__ inline void FinishDispatchOwnedRows(const TokenDispatchConfig& contex
     if (UseDeduplicatedRoutes(params.tilingData)) {
         SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID5>();
         PublishDedupRouteRows(params, completed.expertGlobalRowBegin + completed.localExpertRowBegin,
-                              completed.expertGlobalRowBegin + completed.localExpertRowEnd);
+                              completed.expertGlobalRowBegin + completed.localExpertRowEnd, &progress);
     }
     PublishGmm1TileReady(syncLayout, params, expertIdx, static_cast<int32_t>(PipelineTileM),
                          static_cast<int32_t>(completed.localExpertRowBegin),

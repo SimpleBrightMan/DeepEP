@@ -495,7 +495,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     Aiv1ActivationUb::Finish();
     DrainDispatchCopyBuffers<ActivationType, QuantScaleOutType, false>(
         tokenDispatchConfig_, params_, tokenDispatchScratch_, dispatchAsync_.progress);
-    DrainCombineRowBuffers(combineRowSequence_, waveCombineBuffers_.rowBufferCount, waveCombineBuffers_.eventBase);
+    DrainCombineRowBuffers(combineRowSequence_, waveCombineBuffers_.rowBufferCount, waveCombineBuffers_.eventBase,
+                           UseDeduplicatedRoutes(params_.tilingData));
     timer_.ClearSlice();
     timer_.SetWave(AscendTimer::NO_WAVE);
 }
