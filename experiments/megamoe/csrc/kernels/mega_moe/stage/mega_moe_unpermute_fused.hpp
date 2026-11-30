@@ -66,6 +66,46 @@ __simd_vf__ inline void WeightedUnpermuteVf(__ubuf__ bfloat16_t* inputs, __ubuf_
         asc_storealign_postupdate(output, packed, 128U, mask16);
     }
 }
+
+// Deduplicated Combine fused weighted BF16->FP32->BF16 reduction directly into bf16Out[col].
+__simd_vf__ inline void WeightedCombineToOutVf(__ubuf__ bfloat16_t* inputs, __ubuf__ float* weights,
+                                               __ubuf__ bfloat16_t* output, uint32_t matchCount,
+                                               uint32_t rowStride, uint32_t channels)
+{
+    const auto mask16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t zero;
+    asc_duplicate_scalar(zero, 0);
+    for (uint32_t channel = 0; channel < channels; channel += 128U) {
+        vector_float sum0, sum1, firstScale;
+        auto input = inputs + channel;
+        auto weight = weights;
+        vector_bfloat16_t firstValue;
+        asc_loadalign_postupdate(firstValue, input, rowStride);
+        asc_loadalign_brc_postupdate(firstScale, weight, 1);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0),
+                  reinterpret_cast<vector_bfloat16_t&>(sum1), zero, firstValue);
+        asc_mul(sum0, sum0, firstScale, mask32);
+        asc_mul(sum1, sum1, firstScale, mask32);
+        for (uint32_t item = 1; item < matchCount; ++item) {
+            vector_bfloat16_t value;
+            vector_float low, high, scale;
+            asc_loadalign_postupdate(value, input, rowStride);
+            asc_loadalign_brc_postupdate(scale, weight, 1);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(low),
+                      reinterpret_cast<vector_bfloat16_t&>(high), zero, value);
+            asc_mul(low, low, scale, mask32);
+            asc_mul(high, high, scale, mask32);
+            asc_add(sum0, sum0, low, mask32);
+            asc_add(sum1, sum1, high, mask32);
+        }
+        vector_bfloat16_t out0, out1, packed, unused;
+        asc_float2bfloat16_rn(out0, sum0, mask32, ASC_POSITION_EVEN);
+        asc_float2bfloat16_rn(out1, sum1, mask32, ASC_POSITION_EVEN);
+        asc_deintlv(packed, unused, out0, out1);
+        asc_storealign_postupdate(output, packed, 128U, mask16);
+    }
+}
 }  // namespace MegaMoeImpl
 #endif
 #endif

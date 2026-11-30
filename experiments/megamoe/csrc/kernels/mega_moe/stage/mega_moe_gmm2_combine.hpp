@@ -31,6 +31,7 @@
 #include "../common/mega_moe_mxfp8_utils.hpp"
 #include "../mc2_common/mc2_kernel_utils.hpp"
 #include "../mc2_common/quantize_functions.hpp"
+#include "mega_moe_unpermute_fused.hpp"
 
 namespace MegaMoeImpl {
 
@@ -289,21 +290,22 @@ __aicore__ inline void CombineDeduplicatedWaveTokenRange(const MoeStageCommonCon
     // Partition unused combineMetaBase (12,288 B):
     //   [0, 512):      metaBatchUb (16 rows * 32 B)
     //   [512, 1536):   routeRecordsBatchUb (16 * 64 B)
-    //   [1536, 8704):  accFp32 + rowFp32 (2 * 896 * 4 B = 7168 B)
-    //   [8704, 12288): rowBf16_0 + rowBf16_1 (2 * 896 * 2 B = 3584 B)
+    //   [1536, 2048):  weightsBatchUb (16 * 8 floats = 512 B, 32B-aligned per token)
+    //   [2048, 7168):  chunkBuf0 (2560 BF16 elems = 5120 B, 256B-aligned)
+    //   [7168, 12288): chunkBuf1 (2560 BF16 elems = 5120 B, 256B-aligned)
     constexpr uint32_t kMaxBatch = 16U;
-    constexpr uint32_t kChunkCols = 896U;
+    constexpr uint32_t kChunkBufElems = 2560U;
     uint32_t scratchBaseAddr = static_cast<uint32_t>(scratch.metaInfoTensor.GetPhyAddr());
     LocalTensor<int32_t> metaBatchUb(TPosition::VECCALC, scratchBaseAddr, kMaxBatch * META_INFO_SIZE);
     uint32_t routeBatchBaseAddr = scratchBaseAddr + kMaxBatch * META_INFO_SIZE * sizeof(int32_t);
     LocalTensor<int32_t> routeRecordsBatchUb(TPosition::VECCALC, routeBatchBaseAddr,
                                              kMaxBatch * DEDUP_ROUTE_STRIDE_WORDS);
-    uint32_t fp32BaseAddr = routeBatchBaseAddr + kMaxBatch * DEDUP_ROUTE_STRIDE_WORDS * sizeof(int32_t);
-    LocalTensor<float> accFp32(TPosition::VECCALC, fp32BaseAddr, kChunkCols);
-    LocalTensor<float> rowFp32(TPosition::VECCALC, fp32BaseAddr + kChunkCols * sizeof(float), kChunkCols);
-    uint32_t bf16BaseAddr = fp32BaseAddr + 2U * kChunkCols * sizeof(float);
-    LocalTensor<bfloat16_t> rowBf16_0(TPosition::VECIN, bf16BaseAddr, kChunkCols);
-    LocalTensor<bfloat16_t> rowBf16_1(TPosition::VECIN, bf16BaseAddr + kChunkCols * sizeof(bfloat16_t), kChunkCols);
+    uint32_t weightsBaseAddr = routeBatchBaseAddr + kMaxBatch * DEDUP_ROUTE_STRIDE_WORDS * sizeof(int32_t);
+    LocalTensor<float> weightsBatchUb(TPosition::VECCALC, weightsBaseAddr, kMaxBatch * META_INFO_SIZE);
+    uint32_t chunk0BaseAddr = weightsBaseAddr + kMaxBatch * META_INFO_SIZE * sizeof(float);
+    uint32_t chunk1BaseAddr = chunk0BaseAddr + kChunkBufElems * sizeof(bfloat16_t);
+    LocalTensor<bfloat16_t> chunkBuf0(TPosition::VECIN, chunk0BaseAddr, kChunkBufElems);
+    LocalTensor<bfloat16_t> chunkBuf1(TPosition::VECIN, chunk1BaseAddr, kChunkBufElems);
     DataCopyPadExtParams<bfloat16_t> gm2UbPad{false, 0U, 0U, 0U};
     DataCopyPadExtParams<int32_t> recPad{false, 0U, 0U, 0U};
     DataCopyExtParams recCopy{1U, static_cast<uint32_t>(DEDUP_ROUTE_STRIDE_WORDS * sizeof(int32_t)), 0U, 0U, 0U};
@@ -314,7 +316,6 @@ __aicore__ inline void CombineDeduplicatedWaveTokenRange(const MoeStageCommonCon
     SetFlag<HardEvent::V_MTE2>(ev1);
 
     CombineImpl::CombineTokenRoute termRoutes[kMaxBatch];
-    const uint32_t numChunks = Ops::Base::CeilDiv(common.tokenHiddenDim, kChunkCols);
 
     for (uint32_t batchStart = 0U; batchStart < tokenCount; batchStart += kMaxBatch) {
         uint32_t batchCount = tokenCount - batchStart < kMaxBatch ? tokenCount - batchStart : kMaxBatch;
@@ -350,8 +351,8 @@ __aicore__ inline void CombineDeduplicatedWaveTokenRange(const MoeStageCommonCon
 
         for (uint32_t t = 0U; t < termCount; ++t) {
             uint32_t recBase = t * DEDUP_ROUTE_STRIDE_WORDS;
+            uint32_t wBase = t * META_INFO_SIZE;
             int32_t localRows[META_INFO_SIZE];
-            float localWeights[META_INFO_SIZE];
             uint32_t matchCount = 0U;
             for (uint32_t topkIdx = 0U; topkIdx < params.tilingData->topK; ++topkIdx) {
                 int32_t routeRow = routeRecordsBatchUb.GetValue(recBase + topkIdx);
@@ -360,12 +361,14 @@ __aicore__ inline void CombineDeduplicatedWaveTokenRange(const MoeStageCommonCon
                 }
                 int32_t weightBits = routeRecordsBatchUb.GetValue(recBase + DEDUP_WEIGHT_WORD_OFFSET + topkIdx);
                 localRows[matchCount] = routeRow;
-                localWeights[matchCount] = *reinterpret_cast<const float*>(&weightBits);
+                weightsBatchUb.SetValue(wBase + matchCount, *reinterpret_cast<const float*>(&weightBits));
                 ++matchCount;
             }
             if (matchCount == 0U) {
                 continue;
             }
+            SetFlag<HardEvent::S_V>(ev0);
+            WaitFlag<HardEvent::S_V>(ev0);
 
             const uint32_t outSlot = rowSequence & 1U;
             const TEventID outEv = outSlot == 0U ? ev0 : ev1;
@@ -374,65 +377,59 @@ __aicore__ inline void CombineDeduplicatedWaveTokenRange(const MoeStageCommonCon
                 WaitFlag<HardEvent::MTE3_V>(outEv);
             }
 
-            // Pre-issue (chunk=0, match=0) into rowBf16_0
+            uint32_t chunkCols = ((kChunkBufElems / matchCount) / 128U) * 128U;
+            if (chunkCols > common.tokenHiddenDim) {
+                chunkCols = common.tokenHiddenDim;
+            }
+            const uint32_t numChunks = Ops::Base::CeilDiv(common.tokenHiddenDim, chunkCols);
+            __ubuf__ float* weightsPtr = reinterpret_cast<__ubuf__ float*>(weightsBatchUb[wBase].GetPhyAddr());
+            __ubuf__ bfloat16_t* bf16OutPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(bf16Out.GetPhyAddr());
+
+            // Pre-issue chunk 0 (all matchCount rows in one MTE2 burst) into chunkBuf0
             {
-                uint32_t curCols0 = common.tokenHiddenDim < kChunkCols ? common.tokenHiddenDim : kChunkCols;
+                const uint32_t curCols0 = common.tokenHiddenDim < chunkCols ? common.tokenHiddenDim : chunkCols;
+                const DataCopyExtParams copy0{1U, static_cast<uint32_t>(curCols0 * sizeof(bfloat16_t)), 0U, 0U, 0U};
                 WaitFlag<HardEvent::V_MTE2>(ev0);
-                DataCopyPad(rowBf16_0, gmm2AllOutGm[static_cast<uint64_t>(localRows[0]) * common.tokenHiddenDim],
-                            {1U, static_cast<uint32_t>(curCols0 * sizeof(bfloat16_t)), 0U, 0U, 0U}, gm2UbPad);
+                for (uint32_t m = 0U; m < matchCount; ++m) {
+                    DataCopyPad(chunkBuf0[m * chunkCols],
+                                gmm2AllOutGm[static_cast<uint64_t>(localRows[m]) * common.tokenHiddenDim], copy0,
+                                gm2UbPad);
+                }
                 SetFlag<HardEvent::MTE2_V>(ev0);
             }
-            uint32_t slot = 0U;
             for (uint32_t chunkIdx = 0U; chunkIdx < numChunks; ++chunkIdx) {
-                const uint32_t col = chunkIdx * kChunkCols;
-                const uint32_t curCols =
-                    common.tokenHiddenDim - col < kChunkCols ? common.tokenHiddenDim - col : kChunkCols;
-                for (uint32_t matchIdx = 0U; matchIdx < matchCount; ++matchIdx) {
-                    const TEventID curEv = slot == 0U ? ev0 : ev1;
-                    LocalTensor<bfloat16_t> curBf16 = slot == 0U ? rowBf16_0 : rowBf16_1;
+                const uint32_t curSlot = chunkIdx & 1U;
+                const TEventID curEv = curSlot == 0U ? ev0 : ev1;
+                LocalTensor<bfloat16_t> curBuf = curSlot == 0U ? chunkBuf0 : chunkBuf1;
 
-                    // Prefetch next (chunk, match) into the alternate buffer while Vector processes current
-                    uint32_t nextMatch = matchIdx + 1U;
-                    uint32_t nextChunk = chunkIdx;
-                    if (nextMatch == matchCount) {
-                        nextMatch = 0U;
-                        ++nextChunk;
+                // Prefetch chunkIdx + 1 into the alternate chunk buffer while VF reduces chunkIdx
+                if (chunkIdx + 1U < numChunks) {
+                    const uint32_t nextCol = (chunkIdx + 1U) * chunkCols;
+                    const uint32_t nextCols =
+                        common.tokenHiddenDim - nextCol < chunkCols ? common.tokenHiddenDim - nextCol : chunkCols;
+                    const uint32_t nextSlot = (chunkIdx + 1U) & 1U;
+                    const TEventID nextEv = nextSlot == 0U ? ev0 : ev1;
+                    LocalTensor<bfloat16_t> nextBuf = nextSlot == 0U ? chunkBuf0 : chunkBuf1;
+                    const DataCopyExtParams copyNext{
+                        1U, static_cast<uint32_t>(nextCols * sizeof(bfloat16_t)), 0U, 0U, 0U};
+                    WaitFlag<HardEvent::V_MTE2>(nextEv);
+                    for (uint32_t m = 0U; m < matchCount; ++m) {
+                        DataCopyPad(nextBuf[m * chunkCols],
+                                    gmm2AllOutGm[static_cast<uint64_t>(localRows[m]) * common.tokenHiddenDim + nextCol],
+                                    copyNext, gm2UbPad);
                     }
-                    if (nextChunk < numChunks) {
-                        const uint32_t nextCol = nextChunk * kChunkCols;
-                        const uint32_t nextCols =
-                            common.tokenHiddenDim - nextCol < kChunkCols ? common.tokenHiddenDim - nextCol : kChunkCols;
-                        const uint32_t nextSlot = slot ^ 1U;
-                        const TEventID nextEv = nextSlot == 0U ? ev0 : ev1;
-                        LocalTensor<bfloat16_t> nextBf16 = nextSlot == 0U ? rowBf16_0 : rowBf16_1;
-                        WaitFlag<HardEvent::V_MTE2>(nextEv);
-                        DataCopyPad(
-                            nextBf16,
-                            gmm2AllOutGm[static_cast<uint64_t>(localRows[nextMatch]) * common.tokenHiddenDim + nextCol],
-                            {1U, static_cast<uint32_t>(nextCols * sizeof(bfloat16_t)), 0U, 0U, 0U}, gm2UbPad);
-                        SetFlag<HardEvent::MTE2_V>(nextEv);
-                    }
-
-                    WaitFlag<HardEvent::MTE2_V>(curEv);
-                    Cast(rowFp32, curBf16, RoundMode::CAST_NONE, curCols);
-                    SetFlag<HardEvent::V_MTE2>(curEv);
-                    PipeBarrier<PIPE_V>();
-                    if (matchIdx == 0U) {
-                        Muls(accFp32, rowFp32, localWeights[matchIdx], curCols);
-                    } else {
-                        Muls(rowFp32, rowFp32, localWeights[matchIdx], curCols);
-                        PipeBarrier<PIPE_V>();
-                        Add(accFp32, accFp32, rowFp32, curCols);
-                    }
-                    PipeBarrier<PIPE_V>();
-                    if (matchIdx + 1U == matchCount) {
-                        Cast(bf16Out[col], accFp32, RoundMode::CAST_RINT, curCols);
-                        if (chunkIdx + 1U < numChunks) {
-                            PipeBarrier<PIPE_V>();
-                        }
-                    }
-                    slot ^= 1U;
+                    SetFlag<HardEvent::MTE2_V>(nextEv);
                 }
+
+                const uint32_t col = chunkIdx * chunkCols;
+                const uint32_t curCols =
+                    common.tokenHiddenDim - col < chunkCols ? common.tokenHiddenDim - col : chunkCols;
+                WaitFlag<HardEvent::MTE2_V>(curEv);
+#if defined(__DAV_C310__)
+                WeightedCombineToOutVf(reinterpret_cast<__ubuf__ bfloat16_t*>(curBuf.GetPhyAddr()), weightsPtr,
+                                       bf16OutPtr + col, matchCount, chunkCols, curCols);
+#endif
+                SetFlag<HardEvent::V_MTE2>(curEv);
             }
 
             SetFlag<HardEvent::V_MTE3>(outEv);
@@ -442,6 +439,8 @@ __aicore__ inline void CombineDeduplicatedWaveTokenRange(const MoeStageCommonCon
             SetFlag<HardEvent::MTE3_V>(outEv);
             ++rowSequence;
         }
+        SetFlag<HardEvent::V_S>(ev0);
+        WaitFlag<HardEvent::V_S>(ev0);
     }
 
     // Drain only local V_MTE2 chunk events; MTE3_V ping-pong output rows stay in-flight across slices.
