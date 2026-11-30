@@ -80,6 +80,8 @@ struct DispatchCopyProgress {
     DedupPublishEntry publishEntries[MAX_CACHED_DEDUP_PUBLISH_ROWS]{};
     uint32_t publishCount = 0U;
     bool publishOverflow = false;
+    int32_t metaBatchBaseRow = -1;
+    uint32_t metaBatchCount = 0U;
 };
 
 // 一次只保留一个待发布owner范围；槽号跨任务递增，不能在yield时重置或消费empty事件。
@@ -189,12 +191,33 @@ __aicore__ inline void PublishDedupRouteRows(const Params& params, uint32_t glob
     }
 }
 
+template <typename ActivationType>
+__aicore__ inline void FlushDispatchMetaBatch(const Params& params, TokenDispatchScratch<ActivationType>& scratch,
+                                              DispatchCopyProgress& progress, bool syncWait)
+{
+    if (progress.metaBatchCount == 0U) {
+        return;
+    }
+    GlobalTensor<int32_t> metaInfoGm;
+    metaInfoGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr));
+    SyncFuncStatic<AscendC::HardEvent::S_MTE3, SYNC_EVENT_ID5>();
+    DataCopyPad(metaInfoGm[static_cast<uint64_t>(progress.metaBatchBaseRow) * INT32_PER_256B],
+                scratch.validTopkIndexTensor,
+                {1U, progress.metaBatchCount * static_cast<uint32_t>(INT32_PER_256B * sizeof(int32_t)), 0U, 0U, 0U});
+    if (syncWait) {
+        SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID5>();
+    }
+    progress.metaBatchBaseRow = -1;
+    progress.metaBatchCount = 0U;
+}
+
 template <bool IsBufferReuse, bool TopkWeightsPrefetch, typename ActivationType, typename QuantScaleType>
 __aicore__ inline int64_t FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& context, const Params& params,
                                                         TokenDispatchScratch<ActivationType>& scratch, int32_t bufferIdx,
                                                         int32_t encodedTopkIndex, int32_t remoteRankIdx, int32_t copyIdx,
                                                         GM_ADDR remoteRankBase,
-                                                        GlobalTensor<ActivationType>& remoteRankGlobalTensor)
+                                                        GlobalTensor<ActivationType>& remoteRankGlobalTensor,
+                                                        DispatchCopyProgress& progress)
 {
     (void)remoteRankBase;
     TEventID eventId = static_cast<TEventID>(bufferIdx);
@@ -235,16 +258,38 @@ __aicore__ inline int64_t FetchDispatchTokenAndMetaInfo(const TokenDispatchConfi
     }
     SetFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
 
-    // 与DS相同，DMA进行时由Scalar直接写路由metadata；保留原256B/row ABI，单独隔离协议收益。
-    // 该行只有一个owner；真正发布ready前会等待payload写出并执行DDR barrier。
-    auto route = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
-                 static_cast<uint64_t>(copyIdx) * INT32_PER_256B;
-    WriteGmByPassDCache(route + RANK_ID, remoteRankIdx);
-    WriteGmByPassDCache(route + TOKEN_ID, tokenIndex);
-    WriteGmByPassDCache(route + TOPK_INDEX, topkSlot);
-    if (deduplicateRoutes) {
-        WriteGmByPassDCache(route + TERMINAL_ROUTE,
-                            (static_cast<uint32_t>(encodedTopkIndex) & TERMINAL_ROUTE_BIT) != 0U ? 1 : 0);
+    // Stage contiguous route metadata in idle UB (validTopkIndexTensor) and flush once per slice via MTE3 DMA,
+    // eliminating 4 uncached GM scalar writes per row. Fall back to scalar writes when topkWeightsPrefetch is enabled.
+    const uint32_t maxMetaRows = static_cast<uint32_t>(scratch.validTopkIndexTensor.GetSize()) / INT32_PER_256B;
+    if (!TopkWeightsPrefetch && params.tilingData->topkWeightsPrefetch == 0U && maxMetaRows > 0U) {
+        if (progress.metaBatchCount > 0U &&
+            (copyIdx != progress.metaBatchBaseRow + static_cast<int32_t>(progress.metaBatchCount) ||
+             progress.metaBatchCount >= maxMetaRows)) {
+            FlushDispatchMetaBatch(params, scratch, progress, true);
+        }
+        if (progress.metaBatchCount == 0U) {
+            progress.metaBatchBaseRow = copyIdx;
+        }
+        uint32_t metaBase = progress.metaBatchCount * INT32_PER_256B;
+        scratch.validTopkIndexTensor.SetValue(metaBase + RANK_ID, remoteRankIdx);
+        scratch.validTopkIndexTensor.SetValue(metaBase + TOKEN_ID, tokenIndex);
+        scratch.validTopkIndexTensor.SetValue(metaBase + TOPK_INDEX, topkSlot);
+        if (deduplicateRoutes) {
+            scratch.validTopkIndexTensor.SetValue(
+                metaBase + TERMINAL_ROUTE,
+                (static_cast<uint32_t>(encodedTopkIndex) & TERMINAL_ROUTE_BIT) != 0U ? 1 : 0);
+        }
+        ++progress.metaBatchCount;
+    } else {
+        auto route = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
+                     static_cast<uint64_t>(copyIdx) * INT32_PER_256B;
+        WriteGmByPassDCache(route + RANK_ID, remoteRankIdx);
+        WriteGmByPassDCache(route + TOKEN_ID, tokenIndex);
+        WriteGmByPassDCache(route + TOPK_INDEX, topkSlot);
+        if (deduplicateRoutes) {
+            WriteGmByPassDCache(route + TERMINAL_ROUTE,
+                                (static_cast<uint32_t>(encodedTopkIndex) & TERMINAL_ROUTE_BIT) != 0U ? 1 : 0);
+        }
     }
     return dedupWeightSourceToken;
 }
@@ -327,12 +372,12 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
             nextDedupWeightSourceToken =
                 FetchDispatchTokenAndMetaInfo<false, TopkWeightsPrefetch, ActivationType, QuantScaleType>(
                     context, params, scratch, issueBufferIdx, topkIndex, remoteRankIdx, rowDstOffset + issueIdx,
-                    winRankAddr[remoteRankIdx], remoteRankGlobalTensor);
+                    winRankAddr[remoteRankIdx], remoteRankGlobalTensor, progress);
         } else {
             nextDedupWeightSourceToken =
                 FetchDispatchTokenAndMetaInfo<true, TopkWeightsPrefetch, ActivationType, QuantScaleType>(
                     context, params, scratch, issueBufferIdx, topkIndex, remoteRankIdx, rowDstOffset + issueIdx,
-                    winRankAddr[remoteRankIdx], remoteRankGlobalTensor);
+                    winRankAddr[remoteRankIdx], remoteRankGlobalTensor, progress);
         }
         if (UseDeduplicatedRoutes(params.tilingData)) {
             if (progress.publishCount < DispatchCopyProgress::MAX_CACHED_DEDUP_PUBLISH_ROWS) {
@@ -463,12 +508,14 @@ __aicore__ inline void FinishDispatchOwnedRows(const TokenDispatchConfig& contex
             progress.pendingRow = -1;
             progress.pendingDedupWeightSourceToken = -1;
         }
+        FlushDispatchMetaBatch(params, scratch, progress, false);
         async->expertIdx = expertIdx;
         async->completed = completed;
         async->pending = true;
         SetFlag<HardEvent::MTE3_S>(static_cast<TEventID>(Aiv1AsyncEvents::DispatchDone));
         return;
     }
+    FlushDispatchMetaBatch(params, scratch, progress, false);
     DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch, progress);
     if (UseDeduplicatedRoutes(params.tilingData)) {
         SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID5>();
