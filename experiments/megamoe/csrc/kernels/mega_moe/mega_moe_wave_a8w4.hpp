@@ -293,6 +293,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
             return false;
         }
     }
+    RetireActivation();
 
     uint32_t rows = static_cast<uint32_t>(cursor.slice.end.globalTokenIndex - begin.globalTokenIndex);
     ExpertContext expertContext = CreateExpertContext(commonConfig_);
@@ -444,10 +445,14 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     // 一次初始化、逐块消费/归还，最后统一消费末个credit。初始化也覆盖零激活路径。
     Aiv1ActivationUb::Init();
     uint64_t dispatchWave = 0U;
+    uint32_t activationDefer = 0U;
     while (hasActivation || activationPending_ || hasCombine || !shared.done || dispatchAsync_.pending ||
            dispatch.expertIdx < commonConfig_.moeExpertPerRank ||
            hasCompletion) {
-        bool progressed = RetireActivation();
+        bool progressed = false;
+        if (activationPending_ && activationDefer == 0U) {
+            progressed = RetireActivation();
+        }
         // 严格优先级：路由激活/Gmm2完成 → Dispatch → Combine → 共享激活；
         // 高优任务完成后立即 continue 重查顶部，确保 Dispatch 先喂饱 AIC 且不被 Combine/共享激活抢占。
         const bool priorActivation = hasActivation && activation.wave <= completion.wave +
@@ -461,7 +466,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             if (activation.nextTile >= activation.tileCount) {
                 hasActivation = NextAivSlice(activation, AivTaskKind::Activation);
             }
-            // 不立即 continue：让后续 Dispatch/Combine 与本次 SwiGLU 的 MTE3 写回并行，避免 RetireActivation 同步空等。
+            // 延迟至少 1 次真实 Dispatch issue 或 Combine 后再 RetireActivation，让 SwiGLU MTE3 与通信充分重叠。
+            activationDefer = 1U;
             progressed = true;
         }
         if (!shared.done && TryRunSharedExpertActivation(shared)) {
@@ -472,22 +478,37 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         const bool dispatchNeedsLead =
             hasDispatch && (!hasCombine || dispatchAsync_.pending || dispatchWave <= combine.wave + 2U);
         if (dispatchNeedsLead) {
-            if (!dispatchAsync_.pending && dispatchGroups >= mGroupsPerWave_) {
+            const bool wasPending = dispatchAsync_.pending;
+            if (!wasPending && dispatchGroups >= mGroupsPerWave_) {
                 dispatchGroups = 0U;
                 ++dispatchWave;
             }
             DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
+            if (!wasPending && activationDefer > 0U) {
+                --activationDefer;
+            }
             progressed = true;
         } else if (hasCombine && TryRunReadyCombine(combine)) {
             hasCombine = NextAivSlice(combine, AivTaskKind::Combine);
+            if (activationDefer > 0U) {
+                --activationDefer;
+            }
             progressed = true;
         } else if (hasDispatch) {
-            if (!dispatchAsync_.pending && dispatchGroups >= mGroupsPerWave_) {
+            const bool wasPending = dispatchAsync_.pending;
+            if (!wasPending && dispatchGroups >= mGroupsPerWave_) {
                 dispatchGroups = 0U;
                 ++dispatchWave;
             }
             DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
+            if (!wasPending && activationDefer > 0U) {
+                --activationDefer;
+            }
             progressed = true;
+        }
+        if (!progressed && activationPending_) {
+            activationDefer = 0U;
+            progressed = RetireActivation();
         }
         if (progressed) {
             continue;
