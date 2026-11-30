@@ -444,14 +444,12 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     // 一次初始化、逐块消费/归还，最后统一消费末个credit。初始化也覆盖零激活路径。
     Aiv1ActivationUb::Init();
     uint64_t dispatchWave = 0U;
-    bool preferCombine = false;
     while (hasActivation || activationPending_ || hasCombine || !shared.done || dispatchAsync_.pending ||
            dispatch.expertIdx < commonConfig_.moeExpertPerRank ||
            hasCompletion) {
         bool progressed = RetireActivation();
-        // 此时 AIC 已通过该 Wave 全部输入 ready；保留原激活/Dispatch/Combine 的轮转公平性。
-        // FIX队列里排在该GMM2之前的GMM1必须已安排消费，避免Scalar等待FULL反过来堵住EMPTY归还。
-        // 非lag先消费同wave；lag先消费下一wave。更后面的激活不属于该完成事件的前置依赖。
+        // 严格优先级：路由激活/Gmm2完成 → Dispatch → Combine → 共享激活；
+        // 高优任务完成后立即 continue 重查顶部，确保 Dispatch 先喂饱 AIC 且不被 Combine/共享激活抢占。
         const bool priorActivation = hasActivation && activation.wave <= completion.wave +
             static_cast<uint64_t>(UseGmm2WaveLag(commonConfig_.tokenNum));
         if (hasCompletion && !priorActivation && TryReceiveGmm2Completion(completion, completedSequence)) {
@@ -463,16 +461,25 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             if (activation.nextTile >= activation.tileCount) {
                 hasActivation = NextAivSlice(activation, AivTaskKind::Activation);
             }
+            // 不立即 continue：让后续 Dispatch/Combine 与本次 SwiGLU 的 MTE3 写回并行，避免 RetireActivation 同步空等。
             progressed = true;
         }
         if (!shared.done && TryRunSharedExpertActivation(shared)) {
             progressed = true;
         }
         const bool hasDispatch = dispatchAsync_.pending || dispatch.expertIdx < commonConfig_.moeExpertPerRank;
-        if (hasCombine && (preferCombine || !hasDispatch) &&
-            TryRunReadyCombine(combine)) {
+        // Dispatch 领先 Combine 2 波以内时优先喂饱 AIC；领先超过 2 波后优先跑 Combine 避免尾部长拖。
+        const bool dispatchNeedsLead =
+            hasDispatch && (!hasCombine || dispatchAsync_.pending || dispatchWave <= combine.wave + 2U);
+        if (dispatchNeedsLead) {
+            if (!dispatchAsync_.pending && dispatchGroups >= mGroupsPerWave_) {
+                dispatchGroups = 0U;
+                ++dispatchWave;
+            }
+            DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
+            progressed = true;
+        } else if (hasCombine && TryRunReadyCombine(combine)) {
             hasCombine = NextAivSlice(combine, AivTaskKind::Combine);
-            preferCombine = false;
             progressed = true;
         } else if (hasDispatch) {
             if (!dispatchAsync_.pending && dispatchGroups >= mGroupsPerWave_) {
@@ -480,7 +487,6 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
                 ++dispatchWave;
             }
             DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
-            preferCombine = true;
             progressed = true;
         }
         if (progressed) {
