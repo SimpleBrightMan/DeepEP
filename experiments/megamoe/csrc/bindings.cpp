@@ -50,7 +50,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),
              py::arg("shared_weight_scales2"), py::arg("out"), py::arg("use_optimized") = false,
              py::arg("activation_clamp") = py::none(), py::arg("routed_table") = py::none(),
-             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false)
+             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false, py::arg("latent_io") = py::none())
         .def("warmup_jit", &Plan::warmup_jit, py::arg("shared_mode") = 0)
         .def("release_urma_channels", &Plan::release_urma_channels)
         .def("enable_compute_replay", &Plan::enable_compute_replay)

@@ -31,6 +31,7 @@
 #include "stage/mega_moe_send_mask.hpp"
 #include "stage/mega_moe_workspace_reset.hpp"
 #include "stage/mega_moe_shared_expert_input.hpp"
+#include "mega_moe_latent_prefill.hpp"
 #include "stage/mega_moe_token_dispatch.hpp"
 #include "stage/mega_moe_gmm1_activation.hpp"
 #include "stage/mega_moe_gmm2_combine.hpp"
@@ -124,6 +125,7 @@ protected:
     ExpertWeightTensorListAddrs moeWeightTensorListAddrs_{};
     ExpertWeightTensorListAddrs sharedWeightTensorListAddrs_{};
     MoeStageCommonConfig commonConfig_{};
+    MoeStageCommonConfig sharedConfig_{};
     GmmExecutionConfig gmmExecutionConfig_{};
     BlockWorkspaceContext countWorkspace_{};
     MoeSyncWorkspaceLayout syncWorkspaceLayout_{};
@@ -294,6 +296,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
                      .topK = tilingData->topK,
                      .tokenHiddenDim = k_,
                      .gmm1OutputDim = tilingData->hiddenDim};
+    sharedConfig_ = commonConfig_;
     const int64_t maxOutput = static_cast<int64_t>(tilingData->maxOutputSize);
     const int64_t tileM = static_cast<int64_t>(GMM1_TILE_M);
     int32_t dispatchFlagSlotsPerExpert = static_cast<int32_t>(Ops::Base::CeilDiv(maxOutput, tileM)) * INT_CACHELINE;
@@ -510,13 +513,13 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm1
     GmmRuntimeState runtimeState{startBlockIdx, vecSetSyncCom, pingpongIdx};
     for (uint32_t sharedExpertIdx = 0U; sharedExpertIdx < sharedExpertNum_; ++sharedExpertIdx) {
         UpdateSharedExpertGmm1GlobalBuffer<ActivationType, SharedWeightType, ActivationQuantOutType, QuantScaleOutType,
-                                           ENABLE_A8W4>(commonConfig_, gmmExecutionConfig_, params_.workspaceInfo,
+                                           ENABLE_A8W4>(sharedConfig_, gmmExecutionConfig_, params_.workspaceInfo,
                                                         sharedWeightTensorListAddrs_, sharedEpilogueOp_, gmmAddrInfo,
                                                         sharedExpertIdx);
         if constexpr (ENABLE_A8W4) {
             // Keep shared metadata and event counts separate from routed expert tiles.
             timer_.SetWave(OptimizedAscendTimer::NO_WAVE);
-            timer_.SetSlice(sharedExpertIdx, 0U, commonConfig_.tokenNum);
+            timer_.SetSlice(sharedExpertIdx, 0U, sharedConfig_.tokenNum);
             gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
             // Shared activation uses its own completion protocol, never the routed tile sequence.
             gmmAddrInfo.gmmToEpilogueFlag = nullptr;
@@ -524,7 +527,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm1
         RunGmm1A8W4<QuantOutType, SharedWeightType, bfloat16_t, QuantScaleOutType, QuantScaleOutType, GMM1_TILE_M,
                     EPILOGUE_TILE_M, true>(sharedEpilogueOp_, params_, problemShape, gmmAddrInfo, startBlockIdx,
                                            gmm1TileReadySequence, gmmExecutionConfig_.blockJob,
-                                           sharedExpertIdx * commonConfig_.tokenNum, sharedExpertIdx);
+                                           sharedExpertIdx * sharedConfig_.tokenNum, sharedExpertIdx);
         if constexpr (ENABLE_A8W4) {
             timer_.ClearSlice();
         }
@@ -553,9 +556,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::InitSharedActivation(Pr
         .activationBeta = params_.tilingData->activationBeta,
         .deepInferQuant = params_.tilingData->topkWeightsPrefetch != 0U};
     sharedEpilogueOp_.Init(epilogueParams);
-    Get<M_VALUE>(shape) = commonConfig_.tokenNum;
-    Get<N_VALUE>(shape) = commonConfig_.gmm1OutputDim;
-    Get<K_VALUE>(shape) = commonConfig_.tokenHiddenDim;
+    Get<M_VALUE>(shape) = sharedConfig_.tokenNum;
+    Get<N_VALUE>(shape) = sharedConfig_.gmm1OutputDim;
+    Get<K_VALUE>(shape) = sharedConfig_.tokenHiddenDim;
 }
 
 // 非量化路径：AIV1 最多执行一个共享 tile。未 ready 立即返回，不能挡住路由专家的进展。
@@ -576,19 +579,19 @@ __aicore__ inline bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActiv
         cursor.gmm1Ready = true;
         cursor.nextTile = blockIdx_;
         cursor.tileCount =
-            Ops::Base::CeilDiv(commonConfig_.tokenNum, GMM1_TILE_M) *
-            Ops::Base::CeilDiv(commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF, static_cast<uint32_t>(L1_TILE_N));
+            Ops::Base::CeilDiv(sharedConfig_.tokenNum, GMM1_TILE_M) *
+            Ops::Base::CeilDiv(sharedConfig_.gmm1OutputDim / ACTIVATION_N_HALF, static_cast<uint32_t>(L1_TILE_N));
     }
     if (cursor.nextTile < cursor.tileCount) {
         ProblemShape shape;
         InitSharedActivation(shape);
         GMMAddrInfo addr{};
         UpdateSharedExpertGmm1GlobalBuffer<ActivationType, SharedWeightType, ActivationQuantOutType, QuantScaleOutType,
-                                           ENABLE_A8W4>(commonConfig_, gmmExecutionConfig_, params_.workspaceInfo,
+                                           ENABLE_A8W4>(sharedConfig_, gmmExecutionConfig_, params_.workspaceInfo,
                                                         sharedWeightTensorListAddrs_, sharedEpilogueOp_, addr,
                                                         cursor.expert);
         timer_.SetWave(OptimizedAscendTimer::NO_WAVE);
-        timer_.SetSlice(cursor.expert, 0U, commonConfig_.tokenNum);
+        timer_.SetSlice(cursor.expert, 0U, sharedConfig_.tokenNum);
         addr.timer = timer_.Enabled() ? &timer_ : nullptr;
         RunReadyGmm1ActivationTileA8W4<QuantOutType, SharedWeightType, bfloat16_t, QuantScaleOutType, QuantScaleOutType,
                                        GMM1_TILE_M>(sharedEpilogueOp_, shape, addr, gmmExecutionConfig_.blockJob,
@@ -650,9 +653,9 @@ template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm2()
 {
     ProblemShape problemShape;
-    Get<M_VALUE>(problemShape) = commonConfig_.tokenNum;
-    Get<N_VALUE>(problemShape) = commonConfig_.gmm1OutputDim;
-    Get<K_VALUE>(problemShape) = commonConfig_.tokenHiddenDim;
+    Get<M_VALUE>(problemShape) = sharedConfig_.tokenNum;
+    Get<N_VALUE>(problemShape) = sharedConfig_.gmm1OutputDim;
+    Get<K_VALUE>(problemShape) = sharedConfig_.tokenHiddenDim;
     uint32_t startBlockIdx = 0U;
     int32_t vecSetSyncCom = 0;
     GmmRuntimeState runtimeState{startBlockIdx, vecSetSyncCom, gmm2PingPongIdx_};
@@ -660,16 +663,16 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm2
     constexpr bool aivWriteback = ENABLE_A8W4;
     for (uint32_t sharedExpertIdx = 0U; sharedExpertIdx < sharedExpertNum_; ++sharedExpertIdx) {
         UpdateSharedExpertGmm2GlobalBuffer<ActivationQuantOutType, SharedWeightType, QuantScaleOutType, GMM1_TILE_M>(
-            commonConfig_, gmmExecutionConfig_, params_.workspaceInfo, sharedWeightTensorListAddrs_, gmmAddrInfo,
+            sharedConfig_, gmmExecutionConfig_, params_.workspaceInfo, sharedWeightTensorListAddrs_, gmmAddrInfo,
             sharedExpertIdx);
         if constexpr (ENABLE_A8W4) {
             timer_.SetWave(OptimizedAscendTimer::NO_WAVE);
-            timer_.SetSlice(sharedExpertIdx, 0U, commonConfig_.tokenNum);
+            timer_.SetSlice(sharedExpertIdx, 0U, sharedConfig_.tokenNum);
             gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
         }
         RunGmm2A8W4<ActivationQuantOutType, SharedWeightType, bfloat16_t, QuantScaleOutType, QuantScaleOutType,
                     GMM1_TILE_M, true, true, false, false, false, aivWriteback>(
-            problemShape, gmmAddrInfo, startBlockIdx, gmmExecutionConfig_.blockJob, commonConfig_.tokenNum, 0U);
+            problemShape, gmmAddrInfo, startBlockIdx, gmmExecutionConfig_.blockJob, sharedConfig_.tokenNum, 0U);
         if constexpr (ENABLE_A8W4) {
             timer_.ClearSlice();
         }
@@ -759,7 +762,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
     if constexpr (g_coreType == AIV) {
         timer_.End(OptimizedAscendTimer::AIV_RESET);
     }
-    if (sharedExpertNum_ > 0) {
+    if (commonConfig_.sharedExpertNum > 0) {
         PrepareSharedExpertInput<ActivationType, QuantScaleOutType, A_ELEMS_PER_BYTE>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, sharedExpertPrepareScratch_);
     }

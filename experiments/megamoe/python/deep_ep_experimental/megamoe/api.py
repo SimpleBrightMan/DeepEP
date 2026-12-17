@@ -1119,6 +1119,7 @@ def _run(
     timer=None,
     cumulative_stats=None,
     activation_clamp=None,
+    latent_io=None,
 ):
     import torch
 
@@ -1208,6 +1209,8 @@ def _run(
     replay_active = bool(b._plan is not None and getattr(b._plan, "compute_replay_enabled", False))
     call_backend = select_call_backend(b, data.shape[0], shared_dtype=shared_probe_dtype, compute_replay=replay_active)
     urma = call_backend == "urma"
+    if latent_io is not None and (urma or routed_owner is not None or shared_owner is not None):
+        raise ValueError("Latent prefill needs MTE and stacked expert weights")
     fused = urma or data.shape[0] <= _extension().small_batch_max_tokens
 
     routed_table = None
@@ -1414,7 +1417,11 @@ def _run(
                     tiled = False
                 use_optimized = optimized and (tiled or w1.dtype == torch.float8_e4m3fn)
                 call_shared = (None, None, None, None) if force_s0_mte else shared
-                if routed_table is not None or shared_table is not None:
+                if latent_io is not None:
+                    if not use_optimized or force_s0_mte or not tiled:
+                        raise ValueError("Latent prefill needs tiled W4 routed and FP8 shared weights")
+                    native_args = (True, None, None, None, False, latent_io)
+                elif routed_table is not None or shared_table is not None:
                     native_args = (use_optimized, activation_clamp, routed_table, shared_table)
                 elif use_optimized or activation_clamp is not None:
                     native_args = (use_optimized, activation_clamp)

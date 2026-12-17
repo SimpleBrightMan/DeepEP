@@ -15,6 +15,8 @@
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_launch.hpp"
+#include "kernels/mega_moe/quantized/mega_moe_latent_prefill.hpp"
+#include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
 
 namespace deepep::megamoe {
@@ -26,8 +28,13 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, bool use_optimized,
     c10::optional<double> activation_clamp, c10::optional<torch::Tensor> routed_table,
-    c10::optional<torch::Tensor> shared_table, bool shared_is_nz)
+    c10::optional<torch::Tensor> shared_table, bool shared_is_nz,
+    c10::optional<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>> latent_io)
 {
+    using Shape = MegaMoeOptimizedImpl::LatentPrefill;
+    TORCH_CHECK(!latent_io || (!urma_plan_ && use_optimized && !compute_replay_ && !activation_clamp && !shared_table &&
+                               !routed_table && shared_weight1 && !x_scales),
+                "Latent prefill requires optimized MTE, BF16 latent input and stacked expert weights");
     if (urma_plan_) {
         last_launched_backend_ = "urma";
         return urma_plan_->forward(std::move(x), std::move(x_scales), std::move(topk_ids), std::move(topk_weights),
@@ -155,15 +162,18 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         TORCH_CHECK(shared_weight_scales1->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
                         shared_weight_scales2->scalar_type() == c10::ScalarType::Float8_e8m0fnu,
                     "shared weight scales must be FP8 E8M0");
+        const int64_t shared_h = latent_io ? Shape::Hidden : h;
+        const int64_t shared_n = latent_io ? 2 * Shape::Shared : hidden;
         const int64_t packing = shared_weight_fp8 ? 1 : 2;
-        TORCH_CHECK(shared_weight1->sizes() == torch::IntArrayRef({stored_shared, hidden, h / packing}) &&
-                        shared_weight2->sizes() == torch::IntArrayRef({stored_shared, h, (hidden / 2) / packing}),
-                    "shared weights must match routed H and hiddenDim with the selected packing");
         TORCH_CHECK(
-            shared_weight_scales1->sizes() == torch::IntArrayRef({stored_shared, hidden, CeilDiv(h, int64_t{64}), 2}) &&
-                shared_weight_scales2->sizes() ==
-                    torch::IntArrayRef({stored_shared, h, CeilDiv(hidden / 2, int64_t{64}), 2}),
-            "shared scales must match [S, N, ceil(K/64), 2] for each shared weight");
+            shared_weight1->sizes() == torch::IntArrayRef({stored_shared, shared_n, shared_h / packing}) &&
+                shared_weight2->sizes() == torch::IntArrayRef({stored_shared, shared_h, (shared_n / 2) / packing}),
+            "shared weights must match the shared FFN dimensions and packing");
+        TORCH_CHECK(shared_weight_scales1->sizes() ==
+                            torch::IntArrayRef({stored_shared, shared_n, CeilDiv(shared_h, int64_t{64}), 2}) &&
+                        shared_weight_scales2->sizes() ==
+                            torch::IntArrayRef({stored_shared, shared_h, CeilDiv(shared_n / 2, int64_t{64}), 2}),
+                    "shared scales must match [S, N, ceil(K/64), 2] for each shared weight");
     }
 
     TORCH_CHECK(shared_experts == tiling_.sharedExpertNum, "Shared experts differ from the prepared plan");
@@ -180,14 +190,45 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
-    const auto launch = use_optimized ? mega_moe_optimized_kernel_do : mega_moe_kernel_do;
+    torch::Tensor latent_scratch;
+    MegaMoeLatentIO io{};
+    if (latent_io) {
+        TORCH_CHECK(tiling_.epWorldSize == 8 && experts == 112 && topk == 16 && h == Shape::Routed &&
+                        hidden == 2 * Shape::Intermediate && shared_experts == 1 && bs > 256 &&
+                        !optimized_tiling_->topkWeightsPrefetch && !optimized_tiling_->variableTokenCounts,
+                    "Latent prefill requires K3.1 EP8 K16, TP1, fixed BS > 256 and post-GMM2 weighting");
+        auto& [input, scale, output] = *latent_io;
+        for (auto* tensor : {&input, &scale, &output}) {
+            CheckTensor(*tensor, 2, "latent shared IO");
+            TORCH_CHECK(tensor->device() == x.device() && tensor->is_contiguous(), "Invalid latent shared storage");
+        }
+        TORCH_CHECK(input.scalar_type() == c10::ScalarType::Float8_e4m3fn &&
+                        input.sizes() == torch::IntArrayRef({bs, Shape::Hidden}) &&
+                        scale.scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
+                        scale.sizes() == torch::IntArrayRef({bs, Shape::Hidden / 32}) &&
+                        output.scalar_type() == torch::kBFloat16 && output.sizes() == input.sizes(),
+                    "Invalid full-width MXFP8 input, scale or BF16 shared output");
+        for (auto* tensor :
+             {&x, &y, &input, &scale, &topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2,
+              &*shared_weight1, &*shared_weight2, &*shared_weight_scales1, &*shared_weight_scales2}) {
+            at::assert_no_overlap(output, *tensor);
+        }
+        latent_scratch = torch::empty({bs * Shape::ScratchPerRow}, x.options().dtype(torch::kUInt8));
+        io = {ptr(input), ptr(scale), ptr(output), ptr(latent_scratch)};
+    }
     last_launched_backend_ = use_optimized ? "mte_optimized" : "mte_legacy";
     const auto* tiling = use_optimized ? reinterpret_cast<const uint8_t*>(optimized_tiling_.get())
                                        : reinterpret_cast<const uint8_t*>(&tiling_);
     MegaMoeTilingData local_legacy_tiling;
     MegaMoeOptimizedTilingData local_opt_tiling;
-    if (use_optimized && (activation_clamp || routed_table || shared_table)) {
+    if (use_optimized && (latent_io || activation_clamp || routed_table || shared_table)) {
         local_opt_tiling = *optimized_tiling_;
+        if (latent_io) {
+            local_opt_tiling.actMode = static_cast<uint8_t>(MegaMoeOptimizedImpl::MegaMoeActMode::SITU);
+            local_opt_tiling.actSubMode = static_cast<uint8_t>(MegaMoeOptimizedImpl::MegaMoeActSubMode::LINEAR);
+            local_opt_tiling.activationBeta = 4.0F;
+            local_opt_tiling.activationAlpha = 25.0F;
+        }
         if (activation_clamp) local_opt_tiling.clampLimit = static_cast<float>(*activation_clamp);
         local_opt_tiling.isPerExpertWeightTensor = routed_table.has_value();
         local_opt_tiling.sharedWeightList = shared_table.has_value();
@@ -221,9 +262,22 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         ss2_ptr = reinterpret_cast<uint8_t*>(rows + 3 * shared_experts);
     }
     const bool launch_flag = use_optimized ? compute_replay_ : shared_weight_fp8;
-    launch(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x), opt(x_scales),
-           ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y),
-           ptr(expert_tokens), ptr(workspace_), opt(timer), tiling, ffts_, launch_flag);
+    auto invoke = [&](auto launch, auto... extra) {
+        launch(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x), opt(x_scales),
+               ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr,
+               ptr(y), ptr(expert_tokens), ptr(workspace_), opt(timer), tiling, ffts_, launch_flag, extra...);
+    };
+    if (use_optimized) {
+        invoke(mega_moe_optimized_kernel_do, latent_io ? &io : nullptr);
+    } else {
+        invoke(mega_moe_kernel_do);
+    }
+    if (latent_io) {
+        auto& [input, scale, output] = *latent_io;
+        for (auto* tensor : {&input, &scale, &output}) {
+            c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
+        }
+    }
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.
     for (const auto* tensor : {&x, &topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2,

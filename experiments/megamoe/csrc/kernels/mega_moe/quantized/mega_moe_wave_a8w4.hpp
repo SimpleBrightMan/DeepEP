@@ -29,6 +29,24 @@ private:
 
 public:
     using MegaMoeBase::Init;
+
+    // Called after Init, before any input preparation. Keep the S1 scheduling
+    // and completion flags, but do not copy the latent X into shared buffers
+    // or add the full-width result in the routed Unpermute.
+    __aicore__ inline void BindLatentShared(GM_ADDR input, GM_ADDR scale, GM_ADDR output, GM_ADDR scratch)
+    {
+        this->sharedConfig_.tokenHiddenDim = LatentPrefill::Hidden;
+        this->sharedConfig_.gmm1OutputDim = 2 * LatentPrefill::Shared;
+        commonConfig_.sharedExpertNum = 0;
+        auto& w = params_.workspaceInfo;
+        w.sharedExpertInputDataPtr = input;
+        w.sharedExpertInputScalePtr = scale;
+        w.sharedExpertResultPtr = output;
+        w.sharedExpertGmm1OutPtr = scratch;
+        w.sharedExpertActivationDataPtr = scratch + commonConfig_.tokenNum * LatentPrefill::GateUpBytes;
+        w.sharedExpertActivationScalePtr =
+            w.sharedExpertActivationDataPtr + commonConfig_.tokenNum * LatentPrefill::Shared;
+    }
     __aicore__ inline void Process();
 
 private:
