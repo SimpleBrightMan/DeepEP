@@ -11,6 +11,12 @@ struct MegaMoeLatentIO {
     uint8_t* scale;
     uint8_t* output;
     uint8_t* scratch;
+    uint8_t* down;
+    uint8_t* downScale;
+    uint8_t* up;
+    uint8_t* upScale;
+    uint8_t* gamma;
+    float epsilon;
 };
 
 // Host 和 Bisheng 共享唯一入口声明；FP8 scale 非空时绕过输入量化。

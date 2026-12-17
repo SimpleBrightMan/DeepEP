@@ -31,7 +31,8 @@ __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_optimized_kernel(
     GM_ADDR weight2, GM_ADDR weight_scales1, GM_ADDR weight_scales2, GM_ADDR shared_weight1, GM_ADDR shared_weight2,
     GM_ADDR shared_weight_scales1, GM_ADDR shared_weight_scales2, GM_ADDR y, GM_ADDR expert_token_nums,
     GM_ADDR workspace, GM_ADDR timer, GM_ADDR shared_x, GM_ADDR shared_scale, GM_ADDR shared_y, GM_ADDR shared_scratch,
-    MegaMoeOptimizedTilingData tiling, uint64_t ffts_addr, bool compute_replay)
+    GM_ADDR down, GM_ADDR down_scale, GM_ADDR up, GM_ADDR up_scale, GM_ADDR gamma, MegaMoeOptimizedTilingData tiling,
+    uint64_t ffts_addr, float epsilon, bool compute_replay)
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
@@ -44,7 +45,11 @@ __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_optimized_kernel(
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr, timer);
         if constexpr (Latent) {
-            op.BindLatentShared(shared_x, shared_scale, shared_y, shared_scratch);
+            op.BindLatentShared(shared_x, shared_scale, shared_y, shared_scratch, down != nullptr);
+            if (down != nullptr) {
+                op.ProcessLatentPrefill(down, down_scale, up, up_scale, gamma, epsilon);
+                return;
+            }
         } else {
             op.SetComputeReplay(compute_replay);
         }
@@ -94,18 +99,21 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
             mega_moe_optimized_kernel<true, true, true><<<block_dim, ub_bytes, stream>>>(
                 context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-                workspace, timer, latent->input, latent->scale, latent->output, latent->scratch, tiling, ffts_addr,
+                workspace, timer, latent->input, latent->scale, latent->output, latent->scratch, latent->down,
+                latent->downScale, latent->up, latent->upScale, latent->gamma, tiling, ffts_addr, latent->epsilon,
                 false);
             return;
         }
         mega_moe_optimized_kernel<true, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, nullptr, nullptr, nullptr, nullptr, tiling, ffts_addr, compute_replay);
+            workspace, timer, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tiling,
+            ffts_addr, 0.0F, compute_replay);
     } else {
         mega_moe_optimized_kernel<false><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, nullptr, nullptr, nullptr, nullptr, tiling, ffts_addr, compute_replay);
+            workspace, timer, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tiling,
+            ffts_addr, 0.0F, compute_replay);
     }
 }

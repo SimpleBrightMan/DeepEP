@@ -29,8 +29,12 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, bool use_optimized,
     c10::optional<double> activation_clamp, c10::optional<torch::Tensor> routed_table,
     c10::optional<torch::Tensor> shared_table, bool shared_is_nz,
-    c10::optional<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>> latent_io)
+    c10::optional<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>> latent_io,
+    c10::optional<std::tuple<torch::Tensor, torch::Tensor>> latent_down,
+    c10::optional<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, double>> latent_tail)
 {
+    TORCH_CHECK(!latent_tail || latent_down, "Latent tail requires a fused down projection");
+    TORCH_CHECK(!latent_down || latent_io, "A fused projection needs the latent shared inputs");
     using Shape = MegaMoeOptimizedImpl::LatentPrefill;
     TORCH_CHECK(!latent_io || (!urma_plan_ && use_optimized && !compute_replay_ && !activation_clamp && !shared_table &&
                                !routed_table && shared_weight1 && !x_scales),
@@ -214,7 +218,46 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
             at::assert_no_overlap(output, *tensor);
         }
         latent_scratch = torch::empty({bs * Shape::ScratchPerRow}, x.options().dtype(torch::kUInt8));
-        io = {ptr(input), ptr(scale), ptr(output), ptr(latent_scratch)};
+        io.input = ptr(input);
+        io.scale = ptr(scale);
+        io.output = ptr(output);
+        io.scratch = ptr(latent_scratch);
+        if (latent_tail) {
+            auto& [w, sf, gamma, epsilon] = *latent_tail;
+            CheckTensor(w, 3, "up");
+            CheckTensor(sf, 4, "up scale");
+            CheckTensor(gamma, 1, "gamma");
+            TORCH_CHECK(w.device() == x.device() && sf.device() == x.device() && gamma.device() == x.device() &&
+                            w.scalar_type() == c10::ScalarType::Float8_e4m3fn &&
+                            sf.scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
+                            w.sizes() == torch::IntArrayRef({1, Shape::Hidden, Shape::Routed}) &&
+                            sf.sizes() == torch::IntArrayRef({1, Shape::Hidden, Shape::Routed / 64, 2}) &&
+                            gamma.scalar_type() == torch::kBFloat16 && gamma.size(0) == Shape::Routed &&
+                            gamma.is_contiguous() && std::isfinite(epsilon) && epsilon > 0.0,
+                        "Invalid K3.1 up projection or RMSNorm parameters");
+            io.up = ptr(w);
+            io.upScale = ptr(sf);
+            io.gamma = ptr(gamma);
+            io.epsilon = static_cast<float>(epsilon);
+            for (auto* tensor : {&w, &sf, &gamma}) {
+                c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
+            }
+        }
+        if (latent_down) {
+            auto& [w, sf] = *latent_down;
+            CheckTensor(w, 3, "down");
+            CheckTensor(sf, 4, "down scale");
+            TORCH_CHECK(w.device() == x.device() && sf.device() == x.device() &&
+                            w.scalar_type() == c10::ScalarType::Float8_e4m3fn &&
+                            sf.scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
+                            w.sizes() == torch::IntArrayRef({1, Shape::Routed, Shape::Hidden}) &&
+                            sf.sizes() == torch::IntArrayRef({1, Shape::Routed, Shape::Hidden / 64, 2}),
+                        "Expected a prepared K3.1 MXFP8 down projection");
+            io.down = ptr(w);
+            io.downScale = ptr(sf);
+            c10_npu::NPUCachingAllocator::recordStream(w.storage().data_ptr(), stream);
+            c10_npu::NPUCachingAllocator::recordStream(sf.storage().data_ptr(), stream);
+        }
     }
     last_launched_backend_ = use_optimized ? "mte_optimized" : "mte_legacy";
     const auto* tiling = use_optimized ? reinterpret_cast<const uint8_t*>(optimized_tiling_.get())

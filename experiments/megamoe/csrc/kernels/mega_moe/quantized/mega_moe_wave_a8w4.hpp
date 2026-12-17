@@ -13,6 +13,8 @@
 #include "common/mega_moe_schedule_policy.hpp"
 #include "common/gmm2_aiv_completion.hpp"
 #include "mega_moe_arch35.hpp"
+#include "stage/mega_moe_gmm2_a8w8.hpp"
+#include "stage/mega_moe_latent_tail.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -33,12 +35,13 @@ public:
     // Called after Init, before any input preparation. Keep the S1 scheduling
     // and completion flags, but do not copy the latent X into shared buffers
     // or add the full-width result in the routed Unpermute.
-    __aicore__ inline void BindLatentShared(GM_ADDR input, GM_ADDR scale, GM_ADDR output, GM_ADDR scratch)
+    __aicore__ inline void BindLatentShared(GM_ADDR input, GM_ADDR scale, GM_ADDR output, GM_ADDR scratch, bool project)
     {
         this->sharedConfig_.tokenHiddenDim = LatentPrefill::Hidden;
         this->sharedConfig_.gmm1OutputDim = 2 * LatentPrefill::Shared;
         commonConfig_.sharedExpertNum = 0;
         auto& w = params_.workspaceInfo;
+        if (project) params_.aGmAddr = w.sharedExpertResultPtr;
         w.sharedExpertInputDataPtr = input;
         w.sharedExpertInputScalePtr = scale;
         w.sharedExpertResultPtr = output;
@@ -48,8 +51,11 @@ public:
             w.sharedExpertActivationDataPtr + commonConfig_.tokenNum * LatentPrefill::Shared;
     }
     __aicore__ inline void Process();
+    __aicore__ inline void ProcessLatentPrefill(GM_ADDR down, GM_ADDR downScale, GM_ADDR up, GM_ADDR upScale,
+                                                GM_ADDR gamma, float epsilon);
 
 private:
+    __aicore__ inline void RunDenseProjection(const GMMAddrInfo& addr, uint32_t k, uint32_t n);
     using QuantOutType = typename MegaMoeBase::QuantOutType;
     using ActivationType = typename MegaMoeBase::ActivationType;
     using QuantScaleOutType = typename MegaMoeBase::QuantScaleOutType;
@@ -701,6 +707,121 @@ template <TemplateMegaMoeA8W4WaveTypeClass>
 __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process()
 {
     this->ProcessWave(*this);
+}
+
+// K3.1: TopK is provided by the caller. This path runs only for S1, equal
+// prefill BS, and post-GMM2 weighting. No external tensor aliases the
+// original latent-width S1 result slot, so use it for the BF16 projection.
+template <TemplateMegaMoeA8W4WaveTypeClass>
+__aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::ProcessLatentPrefill(
+    GM_ADDR down, GM_ADDR downScale, GM_ADDR up, GM_ADDR upScale, GM_ADDR gamma, float epsilon)
+{
+    timer_.Start(OptimizedAscendTimer::KERNEL_TIMING);
+    const auto overflow = GetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>();
+    SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(0);
+    auto& workspace = params_.workspaceInfo;
+    const AivJobContext routeJob{this->blockIdx_, this->blockNum_};
+    if constexpr (g_coreType == AIC) {
+        // Independent of route indices. Native MX reads both operands on
+        // Cube. The final FIX must be visible before any AIV quantizes X.
+        GMMAddrInfo addr{};
+        addr.aGlobal = workspace.sharedExpertInputDataPtr;
+        addr.aScaleGlobal = workspace.sharedExpertInputScalePtr;
+        addr.bGlobal = down;
+        addr.bScaleGlobal = downScale;
+        addr.gmm2OutGlobal = params_.aGmAddr;
+        RunDenseProjection(addr, LatentPrefill::Hidden, LatentPrefill::Routed);
+    } else {
+        this->SendAndQuantBuffInit();
+        ResetSyncStatus<false>(this->aivJob_, params_, this->resetBatchElementCount_, this->resetTensor_);
+        if (GetSubBlockIdx() == 1U) {
+            timer_.Start(OptimizedAscendTimer::AIV_ROUTE_MASK);
+            GatherAndSendExpertCompactRoutes(routeJob, commonConfig_, params_, g_winRankAddr_, this->sendMaskConfig_,
+                                             this->sendMaskScratch_);
+            timer_.End(OptimizedAscendTimer::AIV_ROUTE_MASK);
+        }
+    }
+    this->WaitForLocalInput();
+
+    // AIC/AIV0 consume the full-width input while AIV1 quantizes and
+    // publishes the projected rows. The peer handshake covers both writes.
+    int32_t sequence = 0;
+    this->ProcessSharedExpertGmm1(sequence);
+    if constexpr (g_coreType == AIV) {
+        if (GetSubBlockIdx() == 1U) {
+            timer_.Start(OptimizedAscendTimer::AIV_QUANT);
+            QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, false>(
+                routeJob, commonConfig_, params_, this->quantProcessConfig_, this->quantScratch_);
+            PipeBarrier<PIPE_ALL>();
+            timer_.End(OptimizedAscendTimer::AIV_QUANT);
+            timer_.Start(OptimizedAscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
+            CrossRankSyncInWorldSize<true>(params_.peermemInfo.rankSyncInWorldPtr, this->rankId_, this->worldSize_,
+                                           routeJob, this->aivCoreIdx_ - GetSubBlockIdx(),
+                                           workspace.flagTopkValidIndexSyncPtr);
+            timer_.End(OptimizedAscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
+        }
+    }
+
+    ProcessMoeExpertStages(sequence);
+    if constexpr (g_coreType == AIC) {
+        // Shared Down has no routed dependency. A direct GM store frees
+        // both AIVs for the final peer handshake and weighted reduction.
+        SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+        WaitForAllCoreFlags(workspace.flagSharedActivationDonePtr, this->blockNum_);
+        GMMAddrInfo addr{};
+        addr.aGlobal = workspace.sharedExpertActivationDataPtr;
+        addr.aScaleGlobal = workspace.sharedExpertActivationScalePtr;
+        addr.bGlobal = this->sharedWeightTensorListAddrs_.weight2;
+        addr.bScaleGlobal = this->sharedWeightTensorListAddrs_.weightScales2;
+        addr.gmm2OutGlobal = workspace.sharedExpertResultPtr;
+        RunDenseProjection(addr, LatentPrefill::Shared, LatentPrefill::Hidden);
+    } else {
+        this->ProcessOutputStage();
+    }
+    if (up != nullptr) {
+        // The projected input has been dispatched and is no longer read.
+        // Its BF16 slot fits row-major E4M3 plus contiguous E8M0 scales.
+        GM_ADDR data = params_.aGmAddr;
+        GM_ADDR scales = data + commonConfig_.tokenNum * LatentPrefill::Routed;
+        if constexpr (g_coreType == AIV) {
+            NormalizeLatent(this->aivJob_, commonConfig_.tokenNum, params_.y2GmAddr, gamma, epsilon, data, scales);
+        }
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<false>();  // local join of shared Down and all RMSNorm producers
+        // Gate+Up BF16 has retired by the shared activation barrier.
+        GM_ADDR result = workspace.sharedExpertGmm1OutPtr;
+        if constexpr (g_coreType == AIC) {
+            GMMAddrInfo addr{};
+            addr.aGlobal = data;
+            addr.aScaleGlobal = scales;
+            addr.bGlobal = up;
+            addr.bScaleGlobal = upScale;
+            addr.gmm2OutGlobal = result;
+            addr.sharedExpertGmm2TileCounter =
+                reinterpret_cast<__gm__ int32_t*>(workspace.sharedExpertGmm2TileCounterPtr);
+            RunDenseProjection(addr, LatentPrefill::Routed, LatentPrefill::Hidden);
+        } else {
+            AddLatentOutput(this->aivJob_, this->sharedConfig_, params_, result);
+        }
+    }
+    SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(overflow);
+    timer_.End(OptimizedAscendTimer::KERNEL_TIMING);
+    timer_.FlushDynamicCounts();
+}
+
+template <TemplateMegaMoeA8W4WaveTypeClass>
+__aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunDenseProjection(const GMMAddrInfo& addr,
+                                                                                            uint32_t k, uint32_t n)
+{
+    // The GMM2 adapter takes the *preceding* Gate+Up shape [M,2K,N].
+    ProblemShape shape;
+    Get<M_VALUE>(shape) = commonConfig_.tokenNum;
+    Get<N_VALUE>(shape) = 2U * k;
+    Get<K_VALUE>(shape) = n;
+    uint32_t start = 0;
+    RunGmm2Generic<QuantOutType, QuantOutType, bfloat16_t, QuantScaleOutType, QuantScaleOutType, true, GMM1_TILE_M,
+                   true>(shape, addr, start, gmmExecutionConfig_.blockJob);
+    SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
 }
 
 }  // namespace MegaMoeOptimizedImpl

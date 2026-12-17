@@ -122,12 +122,16 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 `k31_prefill` 接收 BF16 输入和已给定的路由。每卡使用相同的 B，B > 256。单机 EP8，每卡持有 112 个路由专家和完整的共享 FFN（TP1）。K16 在 GMM2 后加权。两条 FFN 使用 SiTU，Gate 和 Up 的 softcap 分别取 4 和 25。RMSNorm 的 epsilon 默认为 1e-6。
 
 ```python
-from deep_ep_experimental.megamoe import SymmBuffer, k31_prefill, transform_weights_for_mega_moe
+from deep_ep_experimental.megamoe import (
+    SymmBuffer, k31_prefill, prepare_k31_projections, prepare_k31_shared, transform_weights_for_mega_moe,
+)
 
 # 每张卡先设置本地 NPU，group 使用上文的 StoreGroup。
+B = 3072
 buf = SymmBuffer(group, 896, B, 16, 3584, 3072, num_shared_experts=1, ranks_per_node=8)
 routed = transform_weights_for_mega_moe(r1, r2, layout="tiled", keep_planar=False)
-shared = transform_weights_for_mega_moe(s1, s2, shared=True)
+shared = prepare_k31_shared(s1, s2)
+down, up = prepare_k31_projections(down_raw, up_raw, B)
 buf.prepare(B)
 buf.topk_idx.copy_(ids)          # int32 [B,16]
 buf.topk_weights.copy_(probs)    # float32 [B,16]
@@ -139,22 +143,35 @@ y = k31_prefill(x, down, routed, shared, gamma, up, buf)
 |---|---|---|
 | x、y | [B,7168] | BF16 |
 | gamma | [3584] | BF16 |
-| down、up | [3584,7168]、[7168,3584] | E4M3 |
+| down_raw、up_raw | [3584,7168]、[7168,3584] | E4M3 |
 | r1、r2 | [112,6144,1792]、[112,3584,1536] | uint8，两个 E2M1 一字节 |
-| s1、s2 | [1,12288,7168]、[1,7168,6144] | E4M3 |
+| s1、s2 | [12288,7168]、[7168,6144] | E4M3 |
 
-六个权重都用 `(data, scale)` 传入。逻辑权重 [...,N,K] 的 E8M0 scale 为 [...,N,K/64,2]，按未打包的 K 每 32 个元素分组。支持连续堆叠的专家权重。输入量化一次，W8A8 降维与共享 Gate+Up 复用同一份数据和 scale。中间的 MTE Wave 将路由 W4A8 与共享 W8A8 交错执行，分别写回 3584 维加权结果与 7168 维共享结果。外部算子执行纯 RMSNorm + MX 量化、W8A8 升维和 BF16 Add。无 TP 通信。
+六个权重都用 `(data, scale)` 传入。逻辑权重 [...,N,K] 的 E8M0 scale 为 [...,N,K/64,2]，按未打包的 K 每 32 个元素分组。支持连续堆叠的专家权重。路由沿用原有的分块打包流程，不能直接把每个专家的 NZ 地址当作打包后的权重。
+
+两个准备函数也接受模型 NZ 权重。下表为 NZ 布局下 PyTorch 的逻辑形状，物理分块交给 `npu_format_cast` 处理。权重只在加载阶段转换，单组 GroupedMatmul 的 INT64 `group_list=[B]` 在准备时填好。更换 B 时重新准备投影。
+
+| 模型 NZ 权重 | E4M3 | E8M0 |
+|---|---|---|
+| 降维 | [1,7168,3584] | [1,112,3584,2] |
+| 升维 | [1,3584,7168] | [1,56,7168,2] |
+| 共享 Gate+Up | [7168,12288] | [112,12288,2] |
+| 共享 Down | [6144,7168] | [96,7168,2] |
+
+输入只量化一次，供降维和共享 Gate+Up 复用。TopK 由上游计算，内核仅使用已有的索引和权重准备 Dispatch。降维与路由元数据交换并行，AIV1 在共享 Gate+Up 期间量化 3584 维输入，AIC 在 AIV 做 Combine 收尾和加权归并时计算共享 Down。AIV 对 3584 维路由结果做纯 RMSNorm 和 MX 量化，AIC 在输入就绪后做升维。升维每写回 256 行的全部列，AIV 即可将这一组 BF16 结果与共享输出相加。共享路径不做 TP 通信。RMSNorm 使用 CANN 9.2 的 `ops_nn/ascendc/norm_common` 归约实现。
+
+提供准备后的投影时，`overlap=False` 使用两次独立的单组 NZ GroupedMatmul 作为对照。直接传入旧版 ND 投影仍走独立 QuantMatmul。
 
 设置空闲的八卡、主端口及 `DEEPEP_SHMEM_ENDPOINT` 后执行。示例按单卡 FP8 峰值 864 TFLOP/s 归一化，可按实际硬件覆盖。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 DEEPEP_MEGAMOE_BACKEND=mte \
 torchrun --nproc-per-node 8 --master-port "$MASTER_PORT" \
-  -m deep_ep_experimental.megamoe.k31_benchmark --bs 4096 --routing balanced \
-  --warmup 10 --iters 30 --check-tokens 4 --peak-tflops 864 --output k31-4096.json
+  -m deep_ep_experimental.megamoe.k31_benchmark --bs 3072 --routing balanced --compare \
+  --warmup 30 --iters 100 --check-tokens 4 --peak-tflops 864 --output k31-3072.json
 ```
 
-`--routing random` 使用随机无重复专家和有符号权重。样本来自合成输入，抽查每卡等距 token，用逐专家解包的 E2M1 权重、独立的 SiTU 计算和分开的 RMSNorm、量化验证路由、共享与最终输出。默认要求每卡各项相对 RMSE ≤ 5%，并检查全部输出有限及全部专家计数。设 `--check-tokens 0` 仅测性能。
+`--bs` 取每卡 1024、2048、3072（默认）或 4096。`--compare` 固定权重、输入和路由，按 AB、BA 交替排入对照与掩盖路径，每条路径各跑指定轮数。`--routing random` 使用随机无重复专家和有符号权重。样本来自合成输入，抽查每卡等距 token，用逐专家解包的 E2M1 权重、独立的 SiTU 计算和分开的 RMSNorm、量化验证路由、共享与最终输出。检查全部输出与独立 NZ 投影对照是否逐元素相同，检查全部输出有限、全部专家计数以及抽样的独立参考（默认每卡各项相对 RMSE ≤ 5%）。设 `--check-tokens 0` 仅测性能。
 
 计时从 BF16 输入开始，包含跨卡通信、量化、六次矩阵乘、激活、RMSNorm 和最终 Add，排除权重准备、TopK 生成、预热与精度校验。每轮取八卡 NPU Event 耗时最大值，再对所有正式轮次求均值。分子为每卡平均有效计算量 `B × (4×7168×3584 + 6×16×3584×3072 + 6×7168×6144)` FLOP。W4 权重在 AIV0 反量化后使用 FP8 Cube，分母为均值秒数乘单卡 FP8 峰值。该 MFU 覆盖整个 MoE 层。JSON 保留每卡每轮耗时及精度指标。
 

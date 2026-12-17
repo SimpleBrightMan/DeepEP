@@ -51,7 +51,9 @@ public:
         bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt,
         c10::optional<torch::Tensor> routed_table = c10::nullopt,
         c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false,
-        c10::optional<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>> latent_io = c10::nullopt);
+        c10::optional<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>> latent_io = c10::nullopt,
+        c10::optional<std::tuple<torch::Tensor, torch::Tensor>> latent_down = c10::nullopt,
+        c10::optional<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, double>> latent_tail = c10::nullopt);
 
     void warmup_jit(uint32_t shared_mode = 0);
     void release_urma_channels() noexcept;

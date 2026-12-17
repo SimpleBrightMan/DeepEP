@@ -5,7 +5,7 @@
 
 from .api import SymmBuffer, bf16_mega_moe, fp8_fp4_mega_moe, mega_moe, transform_weights_for_mega_moe
 from .weights import prepare_weights_for_mega_moe
-from .k31 import k31_prefill
+from .k31 import k31_prefill, prepare_k31_projections, prepare_k31_shared
 from deep_ep._store import StoreGroup
 
 __all__ = [
@@ -14,6 +14,8 @@ __all__ = [
     "StoreGroup",
     "mega_moe",
     "k31_prefill",
+    "prepare_k31_projections",
+    "prepare_k31_shared",
     "fp8_fp4_mega_moe",
     "transform_weights_for_mega_moe",
     "prepare_weights_for_mega_moe",

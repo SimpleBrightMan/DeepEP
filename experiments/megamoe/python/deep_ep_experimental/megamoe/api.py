@@ -1120,6 +1120,8 @@ def _run(
     cumulative_stats=None,
     activation_clamp=None,
     latent_io=None,
+    latent_down=None,
+    latent_tail=None,
 ):
     import torch
 
@@ -1421,6 +1423,12 @@ def _run(
                     if not use_optimized or force_s0_mte or not tiled:
                         raise ValueError("Latent prefill needs tiled W4 routed and FP8 shared weights")
                     native_args = (True, None, None, None, False, latent_io)
+                    if latent_down is not None:
+                        _check_shared_fp8_weight_format(latent_down[0], "K3.1 down projection")
+                        native_args += (latent_down,)
+                        if latent_tail is not None:
+                            _check_shared_fp8_weight_format(latent_tail[0], "K3.1 up projection")
+                            native_args += (latent_tail,)
                 elif routed_table is not None or shared_table is not None:
                     native_args = (use_optimized, activation_clamp, routed_table, shared_table)
                 elif use_optimized or activation_clamp is not None:
