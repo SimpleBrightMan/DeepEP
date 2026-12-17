@@ -132,7 +132,7 @@ def _project(inputs, weight):
     )
 
 
-def _experts(latent, quantized, routed, shared, buffer, stats, *, native=None, tail=None):
+def _experts(latent, quantized, routed, shared, buffer, stats, *, native=None, tail=None, timer=None):
     import torch
 
     x, scales = quantized
@@ -149,6 +149,7 @@ def _experts(latent, quantized, routed, shared, buffer, stats, *, native=None, t
         shared_l2_weights=shared[1],
         out=routed_y,
         cumulative_stats=stats,
+        timer=timer,
         latent_io=(x, scales.view(bs, H // 32), shared_y),
         latent_down=native,
         latent_tail=tail,
@@ -172,7 +173,9 @@ def _validate_buffer(buffer, bs):
         raise ValueError("K3.1 prefill requires EP8 E896 K16 H3584 I3072 S1 W4A8 with fixed BS > 256")
 
 
-def k31_prefill(x, down, routed, shared, gamma, up, buffer, *, epsilon=1e-6, cumulative_stats=None, overlap=True):
+def k31_prefill(
+    x, down, routed, shared, gamma, up, buffer, *, epsilon=1e-6, cumulative_stats=None, overlap=True, timer=None
+):
     """Return BF16 [BS,7168]. All eight ranks must submit equal BS in the same order.
 
     Use prepare_k31_projections for overlapped execution. Raw ND down/up
@@ -221,7 +224,9 @@ def k31_prefill(x, down, routed, shared, gamma, up, buffer, *, epsilon=1e-6, cum
     else:
         latent = _grouped_project(quantized, down) if prepared else _project(quantized, down)
     tail = (*up.native, gamma, float(epsilon)) if native is not None else None
-    routed_y, shared_y = _experts(latent, quantized, routed, shared, buffer, cumulative_stats, native=native, tail=tail)
+    routed_y, shared_y = _experts(
+        latent, quantized, routed, shared, buffer, cumulative_stats, native=native, tail=tail, timer=timer
+    )
     if tail is not None:
         return shared_y
     norm, sf, _ = torch_npu.npu_rms_norm_dynamic_mx_quant(

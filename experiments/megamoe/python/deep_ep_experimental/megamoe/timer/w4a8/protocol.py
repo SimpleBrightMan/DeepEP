@@ -50,6 +50,14 @@ DYNAMIC_NAMES = [
     "AIV_COMBINE_ISSUE",
     "AIV_SHARED_GMM2_WAIT",
     "AIV_SHARED_GMM2_WRITEBACK",
+    "AIC_LATENT_DOWN",
+    "K31_ROUTED",
+    "AIC_SHARED_ACT_WAIT",
+    "AIV_LATENT_NORM",
+    "K31_TAIL_JOIN",
+    "AIC_LATENT_UP",
+    "AIV_LATENT_ADD",
+    "AIV_LATENT_UP_WAIT",
 ]
 
 # W4 动态槽保存 tile/slice；其他路径保持原有区间协议。
@@ -96,6 +104,7 @@ def _layout(names):
 
 
 LAYOUT = _layout(DYNAMIC_NAMES)
+WAVE_LAYOUT = _layout(DYNAMIC_NAMES[:31])
 LEGACY_LAYOUT = _layout(DYNAMIC_NAMES[:16])
 COUNTERS_PER_CORE = LAYOUT.counters_per_core
 N_TIMING_COUNTER = LAYOUT.timing_counters
@@ -110,9 +119,13 @@ TOTAL_BUFFER_SIZE = LAYOUT.total
 def layout_for_size(size):
     if size == LAYOUT.total:
         return LAYOUT
+    if size == WAVE_LAYOUT.total:
+        return WAVE_LAYOUT
     if size == LEGACY_LAYOUT.total:
         return LEGACY_LAYOUT
-    raise ValueError(f"Invalid W4A8 timer size {size}; expected {LAYOUT.total} or {LEGACY_LAYOUT.total} int64 values")
+    raise ValueError(
+        f"Invalid W4A8 timer size {size}; expected {LAYOUT.total}, {WAVE_LAYOUT.total} or {LEGACY_LAYOUT.total} int64 values"
+    )
 
 
 def task_metadata(raw, core_id, logical_index, layout=LAYOUT):

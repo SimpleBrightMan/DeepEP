@@ -216,8 +216,8 @@ def run(args, group):
 
     down, up = prepare_k31_projections(params[0], params[4], args.bs)
 
-    def call(counts=None, *, overlap=True):
-        return k31_prefill(x, down, *params[1:4], up, buffer, cumulative_stats=counts, overlap=overlap)
+    def call(counts=None, *, overlap=True, timer=None):
+        return k31_prefill(x, down, *params[1:4], up, buffer, cumulative_stats=counts, overlap=overlap, timer=timer)
 
     torch.npu.synchronize()
     group.barrier("K3.1 weights prepared")
@@ -234,6 +234,27 @@ def run(args, group):
         for row in checks
     )
     report = _measure(group, call, args) if ok else {}
+    if ok and args.timer_dir is not None:
+        # Capture a separate launch on every rank. Never fold these samples
+        # into the event benchmark or compare absolute timestamps across ranks.
+        if not buffer.timer_enabled:
+            raise RuntimeError("--timer-dir requires DEEPEP_MEGAMOE_TIMER=ON")
+        args.timer_dir.mkdir(parents=True, exist_ok=True)
+        expected = call()
+        timer = buffer.allocate_timer(bs=args.bs)
+        torch.npu.synchronize()
+        group.barrier("before K3.1 trace")
+        actual = call(timer=timer)
+        torch.npu.synchronize()
+        if not torch.equal(actual, expected):
+            raise RuntimeError("Timer changed the K3.1 result")
+        from .timer.w4a8.k31 import write_core_csv
+
+        raw = timer.cpu().numpy().astype("<i8", copy=False)
+        write_core_csv(raw, args.timer_dir / f"rank_{rank}_cores.csv")
+        with (args.timer_dir / f"rank_{rank}_npu_time.bin").open("xb") as stream:
+            raw.tofile(stream)
+        group.barrier("K3.1 trace saved")
     report.update(
         bs_per_rank=args.bs,
         ep=EP,
@@ -269,6 +290,7 @@ def run(args, group):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--timer-dir", type=Path, help="Save an additional per-core timer pass on all eight ranks")
     parser.add_argument("--bs", type=int, choices=(1024, 2048, 3072, 4096), default=3072)
     parser.add_argument("--compare", action="store_true", help="Interleave with two standalone NZ projections")
     parser.add_argument("--routing", choices=("balanced", "random"), default="balanced")

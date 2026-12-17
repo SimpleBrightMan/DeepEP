@@ -94,7 +94,7 @@ __aicore__ inline void NormalizeLatent(const AivJobContext& job, uint32_t bs, GM
 // The up projection publishes one counter per 256-row M group after FIX.
 // AIVs add completed groups while the Cube proceeds with later groups.
 __aicore__ inline void AddLatentOutput(const AivJobContext& job, const MoeStageCommonConfig& shared,
-                                       const Params& params, GM_ADDR upOutput)
+                                       const Params& params, GM_ADDR upOutput, OptimizedAscendTimerDevice& timer)
 {
     constexpr uint32_t width = LatentPrefill::Hidden;
     GlobalTensor<bfloat16_t> up, dst;
@@ -109,7 +109,9 @@ __aicore__ inline void AddLatentOutput(const AivJobContext& job, const MoeStageC
     for (uint32_t token = job.jobIndex; token < shared.tokenNum; token += job.totalJobs) {
         const uint32_t group = token / L1_TILE_M_256;
         if (group != last) {
+            const int wait = timer.BeginBoundary(OptimizedAscendTimer::AIV_LATENT_UP_WAIT);
             WaitForSharedExpertResult<L1_TILE_M_256>(shared, params, group, 0U);
+            timer.EndBoundary(OptimizedAscendTimer::AIV_LATENT_UP_WAIT, wait);
             last = group;
         }
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);

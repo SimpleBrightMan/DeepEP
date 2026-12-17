@@ -175,6 +175,17 @@ torchrun --nproc-per-node 8 --master-port "$MASTER_PORT" \
 
 计时从 BF16 输入开始，包含跨卡通信、量化、六次矩阵乘、激活、RMSNorm 和最终 Add，排除权重准备、TopK 生成、预热与精度校验。每轮取八卡 NPU Event 耗时最大值，再对所有正式轮次求均值。分子为每卡平均有效计算量 `B × (4×7168×3584 + 6×16×3584×3072 + 6×7168×6144)` FLOP。W4 权重在 AIV0 反量化后使用 FP8 Cube，分母为均值秒数乘单卡 FP8 峰值。该 MFU 覆盖整个 MoE 层。JSON 保留每卡每轮耗时及精度指标。
 
+#### K3.1 核间负载与等待分析
+
+在 `DEEPEP_MEGAMOE_TIMER=ON` 构建中，为上述命令添加 `--timer-dir k31-trace`（使用新目录）。计时批次结束后，八卡额外采集一次前向，并与不传 timer 的完整输出逐元素比对。正式性能对照使用关闭 Timer 的构建。每卡的原始计时文件约 585 MiB。
+
+- `rank_<rank>_cores.csv` 每行对应一个 AIC、AIV0 或 AIV1。先按 rank 和 lane 分组，检查 `AIC_GMM1_ISSUE_tile_rows` 与 `AIC_GMM2_ISSUE_tile_rows`。每个 N tile 按有效 M 行数计一次，因此这两列反映各层的计算负载，不能当作唯一 token 数相加。
+- `K31_ROUTED_us` 覆盖路由阶段。AIC 的 `AIC_GMM1_WAIT_us` 记录等 Dispatch 数据就绪的时间，`AIC_GMM2_WAIT_us` 记录等激活就绪的时间。两者之和除以同一 AIC 的路由跨度可估算显式依赖等待占比。异步发射和执行可重叠，这个占比不能直接当作 Cube 空闲率。
+- `K31_TAIL_JOIN_us` 覆盖共享 Down 与 RMSNorm 量化之后的本地汇合。`AIV_LATENT_UP_WAIT_us` 包含在 `AIV_LATENT_ADD_us` 中。AIV 等升维期间 AIC 仍可计算，不能将各核等待时间直接累加为端到端损失。
+- 运行 `python -m deep_ep_experimental.megamoe.timer.w4a8 k31-trace --ranks 0 --include-wait` 可把 rank 0 的二进制打点转成时间线。各卡时钟分别计时。
+
+两个 M 块的专家切片里，满块和尾块原本固定落在偶数核和奇数核。K3.1 融合路径在奇数 Wave 内交换相邻计算核的逻辑任务，同步调整 AIV1 的激活消费顺序。各物理核的完成标志、通信分工与专家输出地址保持不变。
+
 ### BF16 接口
 
 推理和训练调用同一个 `bf16_mega_moe`。`SymmBuffer.need_grad` 决定路由权重的乘法位置和反向语义。BF16 只计算路由专家，`num_shared_experts` 取 0，两个共享权重参数均留空。

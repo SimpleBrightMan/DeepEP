@@ -101,7 +101,8 @@ protected:
     template <bool SourceGmm1Fused, typename WaveKernel>
     __aicore__ inline void RunGmm2CombineForExpert(const ExpertContext& expertContext, const ExpertSlice& slice,
                                                    GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
-                                                   WaveKernel& gmm2WaveContext, bool reverseBlocks = true);
+                                                   WaveKernel& gmm2WaveContext, const BlockJobContext& tileJob,
+                                                   bool reverseBlocks = true);
 
     __aicore__ inline void PrepareGmmExpertContext(ExpertContext& expertContext, uint32_t expertIdx);
     __aicore__ inline void ProcessSharedExpertGmm1(int32_t& gmm1TileReadySequence);
@@ -684,7 +685,7 @@ template <TemplateMegaMoeTypeClass>
 template <bool SourceGmm1Fused, typename WaveKernel>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::RunGmm2CombineForExpert(
     const ExpertContext& expertContext, const ExpertSlice& slice, GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
-    WaveKernel& gmm2WaveContext, bool reverseBlocks)
+    WaveKernel& gmm2WaveContext, const BlockJobContext& tileJob, bool reverseBlocks)
 {
     const uint32_t nTiles = Ops::Base::CeilDiv(commonConfig_.tokenHiddenDim, uint32_t(L1_TILE_N));
     const uint32_t tileCount = GetMGroupCountForRows(slice.rowCount, GMM1_TILE_M) * nTiles;
@@ -702,9 +703,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::RunGmm2CombineForExpert
     }
     RunGmm2A8W4<ActivationQuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType, QuantScaleOutType, GMM1_TILE_M,
                 false, true, false, true, SourceGmm1Fused>(
-        shape, gmmAddrInfo, startBlockIdx, gmmExecutionConfig_.blockJob,
-        static_cast<uint32_t>(Get<M_VALUE>(expertContext.problemShape)), slice.rowStartInExpert, &params_, nullptr,
-        reverseBlocks, &gmm2WaveContext);
+        shape, gmmAddrInfo, startBlockIdx, tileJob, static_cast<uint32_t>(Get<M_VALUE>(expertContext.problemShape)),
+        slice.rowStartInExpert, &params_, nullptr, reverseBlocks, &gmm2WaveContext);
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 0U) timer_.EndSpan(OptimizedAscendTimer::AIV_GMM2_PROLOGUE);
     }

@@ -37,6 +37,7 @@ public:
     // or add the full-width result in the routed Unpermute.
     __aicore__ inline void BindLatentShared(GM_ADDR input, GM_ADDR scale, GM_ADDR output, GM_ADDR scratch, bool project)
     {
+        balancePairs_ = project;
         this->sharedConfig_.tokenHiddenDim = LatentPrefill::Hidden;
         this->sharedConfig_.gmm1OutputDim = 2 * LatentPrefill::Shared;
         commonConfig_.sharedExpertNum = 0;
@@ -69,6 +70,21 @@ private:
     static constexpr bool ASYNC_GMM1 = true;
     // 两层同向分核；执行、空任务判断与完成通知必须共用这个方向。
     static constexpr bool GMM2_REVERSE_BLOCKS = false;
+
+    // With two M tiles the swizzle assigns the full row group and the tail
+    // to adjacent logical cores. Both K3.1 projections have even N tile counts
+    // (24 and 14), so the rolling cursor alone never changes that parity.
+    // Rotate within a pair only. Physical flags and completion owners do not
+    // move: on an even core count each pair owns either both tiles or neither.
+    bool balancePairs_ = false;
+    __aicore__ inline BlockJobContext RoutedJob(uint32_t rows, uint64_t wave) const
+    {
+        auto job = gmmExecutionConfig_.blockJob;
+        if (balancePairs_ && rows > GMM1_TILE_M && rows < 2 * GMM1_TILE_M && job.totalJobs % 2U == 0U) {
+            job.jobIndex ^= static_cast<uint32_t>(wave & 1U);
+        }
+        return job;
+    }
 
     using Gmm1Config = GmmKernel::Config<true, QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
                                          QuantScaleOutType, false, false, false, true, FuseGateUp>;
@@ -135,11 +151,13 @@ private:
 
     __aicore__ inline void RunGmm1ActivationForExpert(const ExpertContext& expertContext, const ExpertSlice& slice,
                                                       GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
-                                                      int32_t& gmm1TileReadySequence, uint32_t gmm1TilesPerMGroup);
+                                                      int32_t& gmm1TileReadySequence, uint32_t gmm1TilesPerMGroup,
+                                                      uint64_t waveId);
     __aicore__ inline void DispatchNextExpertSlice(ExpertTokenPosition& position, uint32_t& waveMGroupCount,
                                                    uint64_t waveId, bool stridedSmall = false);
     __aicore__ inline void RunGmm2CombineForWaveRange(const ExpertWaveRange& wave, ExpertContext& gmm2ExpertContext,
-                                                      GMMAddrInfo& gmm2AddrInfo, uint32_t& startBlockIdx);
+                                                      GMMAddrInfo& gmm2AddrInfo, uint32_t& startBlockIdx,
+                                                      uint64_t waveId);
     __aicore__ inline void ProcessMoeExpertStages(int32_t& gmm1TileReadySequence);
     __aicore__ inline void ProcessGmmWaves(int32_t& gmm1TileReadySequence);
 
@@ -157,7 +175,7 @@ private:
 template <TemplateMegaMoeA8W4WaveTypeClass>
 __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm1ActivationForExpert(
     const ExpertContext& expertContext, const ExpertSlice& slice, GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
-    int32_t& gmm1TileReadySequence, uint32_t gmm1TilesPerMGroup)
+    int32_t& gmm1TileReadySequence, uint32_t gmm1TilesPerMGroup, uint64_t waveId)
 {
     uint32_t problemTileCount = GetMGroupCountForRows(slice.rowCount, GMM1_TILE_M) * gmm1TilesPerMGroup;
     if (HandleWaveProblemWithoutWork(problemTileCount, gmmExecutionConfig_.blockJob, startBlockIdx)) {
@@ -184,7 +202,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm1
     RunGmm1A8W4<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType, QuantScaleOutType, GMM1_TILE_M,
                 EPILOGUE_TILE_M, false, true, FuseGateUp>(
         epilogueOp_, params_, sliceProblemShape, gmmAddrInfo, startBlockIdx, gmm1TileReadySequence,
-        gmmExecutionConfig_.blockJob, static_cast<uint32_t>(slice.globalRowStart), slice.expertIdx,
+        RoutedJob(slice.rowCount, waveId), static_cast<uint32_t>(slice.globalRowStart), slice.expertIdx,
         &gmm1CatlassContext_);
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 0U) {
@@ -297,7 +315,8 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextAiv
             return true;
         }
         cursor.tileCount = GetMGroupCountForRows(rows, GMM1_TILE_M) * gmm1N;
-        cursor.nextTile = (job.jobIndex + job.totalJobs - cursor.startBlockIdx) % job.totalJobs;
+        const auto owner = RoutedJob(rows, cursor.wave);
+        cursor.nextTile = (owner.jobIndex + job.totalJobs - cursor.startBlockIdx) % job.totalJobs;
         cursor.startBlockIdx = (cursor.startBlockIdx + cursor.tileCount) % job.totalJobs;
         if (cursor.nextTile < cursor.tileCount) {
             return true;
@@ -525,7 +544,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 // Wave 在专家内结束时需包含该专家；在专家边界结束时，waveEndPosition 已指向下一专家。
 template <TemplateMegaMoeA8W4WaveTypeClass>
 __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm2CombineForWaveRange(
-    const ExpertWaveRange& wave, ExpertContext& gmm2ExpertContext, GMMAddrInfo& gmm2AddrInfo, uint32_t& startBlockIdx)
+    const ExpertWaveRange& wave, ExpertContext& gmm2ExpertContext, GMMAddrInfo& gmm2AddrInfo, uint32_t& startBlockIdx,
+    uint64_t waveId)
 {
     const auto& waveBeginPosition = wave.begin;
     const auto& waveEndPosition = wave.end;
@@ -552,7 +572,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm2
             const bool owns =
                 GetGmmFirstOwnedTile(job.jobIndex, job.totalJobs, startBlockIdx, GMM2_REVERSE_BLOCKS) < tiles;
             this->template RunGmm2CombineForExpert<FuseGateUp>(gmm2ExpertContext, slice, gmm2AddrInfo, startBlockIdx,
-                                                               gmm2WaveContext_, GMM2_REVERSE_BLOCKS);
+                                                               gmm2WaveContext_, RoutedJob(slice.rowCount, waveId),
+                                                               GMM2_REVERSE_BLOCKS);
             if constexpr (g_coreType == AIC) {
                 if (owns) {
                     // FULL 排在本 slice 的全部 FIX 后、下一个 slice 的输出前；不排空到 Scalar。
@@ -627,8 +648,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunNext
         const uint32_t tilesPerMGroup =
             Ops::Base::CeilDiv(commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF, static_cast<uint32_t>(GMM1_TASK_N));
         timer_.SetWave(static_cast<int64_t>(waveId));
-        RunGmm1ActivationForExpert(gmm1ExpertContext, slice, gmm1AddrInfo, startBlockIdx, readySequence,
-                                   tilesPerMGroup);
+        RunGmm1ActivationForExpert(gmm1ExpertContext, slice, gmm1AddrInfo, startBlockIdx, readySequence, tilesPerMGroup,
+                                   waveId);
     }
 }
 
@@ -681,7 +702,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         if (!gmm2LagActive || gmm1Count > 1U) {
             const ExpertWaveRange& gmm2Wave = gmm2LagActive ? pendingWave : wave;
             timer_.SetWave(static_cast<int64_t>(gmm2Count));
-            RunGmm2CombineForWaveRange(gmm2Wave, gmm2ExpertContext, gmm2AddrInfo, gmm2StartBlockIdx);
+            RunGmm2CombineForWaveRange(gmm2Wave, gmm2ExpertContext, gmm2AddrInfo, gmm2StartBlockIdx, gmm2Count);
             UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, ++gmm2Count);
         }
         if (gmm2LagActive) {
@@ -691,7 +712,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     // 计算侧补跑最后一个 Wave；非量化 AIV1 仍按自己的 ready 游标发送 Combine。
     if (gmm2Count < gmm1Count) {
         timer_.SetWave(static_cast<int64_t>(gmm2Count));
-        RunGmm2CombineForWaveRange(pendingWave, gmm2ExpertContext, gmm2AddrInfo, gmm2StartBlockIdx);
+        RunGmm2CombineForWaveRange(pendingWave, gmm2ExpertContext, gmm2AddrInfo, gmm2StartBlockIdx, gmm2Count);
         UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, ++gmm2Count);
     }
     if constexpr (ASYNC_GMM1) {
@@ -730,7 +751,9 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         addr.bGlobal = down;
         addr.bScaleGlobal = downScale;
         addr.gmm2OutGlobal = params_.aGmAddr;
+        const int downIndex = timer_.BeginBoundary(OptimizedAscendTimer::AIC_LATENT_DOWN);
         RunDenseProjection(addr, LatentPrefill::Hidden, LatentPrefill::Routed);
+        timer_.EndBoundary(OptimizedAscendTimer::AIC_LATENT_DOWN, downIndex);
     } else {
         this->SendAndQuantBuffInit();
         ResetSyncStatus<false>(this->aivJob_, params_, this->resetBatchElementCount_, this->resetTensor_);
@@ -762,19 +785,25 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         }
     }
 
+    const int routedIndex = timer_.BeginBoundary(OptimizedAscendTimer::K31_ROUTED);
     ProcessMoeExpertStages(sequence);
+    timer_.EndBoundary(OptimizedAscendTimer::K31_ROUTED, routedIndex);
     if constexpr (g_coreType == AIC) {
         // Shared Down has no routed dependency. A direct GM store frees
         // both AIVs for the final peer handshake and weighted reduction.
         SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+        const int sharedWait = timer_.BeginBoundary(OptimizedAscendTimer::AIC_SHARED_ACT_WAIT);
         WaitForAllCoreFlags(workspace.flagSharedActivationDonePtr, this->blockNum_);
+        timer_.EndBoundary(OptimizedAscendTimer::AIC_SHARED_ACT_WAIT, sharedWait);
         GMMAddrInfo addr{};
         addr.aGlobal = workspace.sharedExpertActivationDataPtr;
         addr.aScaleGlobal = workspace.sharedExpertActivationScalePtr;
         addr.bGlobal = this->sharedWeightTensorListAddrs_.weight2;
         addr.bScaleGlobal = this->sharedWeightTensorListAddrs_.weightScales2;
         addr.gmm2OutGlobal = workspace.sharedExpertResultPtr;
+        const int sharedIndex = timer_.BeginBoundary(OptimizedAscendTimer::AIC_SHARED_GMM2);
         RunDenseProjection(addr, LatentPrefill::Shared, LatentPrefill::Hidden);
+        timer_.EndBoundary(OptimizedAscendTimer::AIC_SHARED_GMM2, sharedIndex);
     } else {
         this->ProcessOutputStage();
     }
@@ -784,10 +813,14 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         GM_ADDR data = params_.aGmAddr;
         GM_ADDR scales = data + commonConfig_.tokenNum * LatentPrefill::Routed;
         if constexpr (g_coreType == AIV) {
+            const int normIndex = timer_.BeginBoundary(OptimizedAscendTimer::AIV_LATENT_NORM);
             NormalizeLatent(this->aivJob_, commonConfig_.tokenNum, params_.y2GmAddr, gamma, epsilon, data, scales);
+            timer_.EndBoundary(OptimizedAscendTimer::AIV_LATENT_NORM, normIndex);
         }
+        const int joinIndex = timer_.BeginBoundary(OptimizedAscendTimer::K31_TAIL_JOIN);
         PipeBarrier<PIPE_ALL>();
         SyncAll<false>();  // local join of shared Down and all RMSNorm producers
+        timer_.EndBoundary(OptimizedAscendTimer::K31_TAIL_JOIN, joinIndex);
         // Gate+Up BF16 has retired by the shared activation barrier.
         GM_ADDR result = workspace.sharedExpertGmm1OutPtr;
         if constexpr (g_coreType == AIC) {
@@ -799,9 +832,13 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             addr.gmm2OutGlobal = result;
             addr.sharedExpertGmm2TileCounter =
                 reinterpret_cast<__gm__ int32_t*>(workspace.sharedExpertGmm2TileCounterPtr);
+            const int upIndex = timer_.BeginBoundary(OptimizedAscendTimer::AIC_LATENT_UP);
             RunDenseProjection(addr, LatentPrefill::Routed, LatentPrefill::Hidden);
+            timer_.EndBoundary(OptimizedAscendTimer::AIC_LATENT_UP, upIndex);
         } else {
-            AddLatentOutput(this->aivJob_, this->sharedConfig_, params_, result);
+            const int addIndex = timer_.BeginBoundary(OptimizedAscendTimer::AIV_LATENT_ADD);
+            AddLatentOutput(this->aivJob_, this->sharedConfig_, params_, result, timer_);
+            timer_.EndBoundary(OptimizedAscendTimer::AIV_LATENT_ADD, addIndex);
         }
     }
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(overflow);

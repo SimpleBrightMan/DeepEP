@@ -94,3 +94,41 @@ def test_truncated_and_overflow_rejected(raw_file):
 def test_sync_alignment_is_explicit_and_requires_anchor():
     with pytest.raises(ValueError, match="missing"):
         synchronized_rank_bases({0: [{"name": "AIC_GMM1", "start_cycle": 100, "end_cycle": 200}]})
+
+
+def test_pre_k31_and_current_wave_layouts_do_not_alias():
+    assert p.layout_for_size(p.WAVE_LAYOUT.total).names == tuple(p.DYNAMIC_NAMES[:31])
+    assert p.layout_for_size(p.LEGACY_LAYOUT.total).names == tuple(p.DYNAMIC_NAMES[:16])
+    assert p.layout_for_size(p.TOTAL_BUFFER_SIZE).names[-1] == "AIV_LATENT_UP_WAIT"
+    assert p.WAVE_LAYOUT.total < p.TOTAL_BUFFER_SIZE
+
+
+def test_k31_tile_work_counts_and_wait_holes(tmp_path):
+    import numpy as np
+    from deep_ep_experimental.megamoe.timer.w4a8.k31 import core_metrics
+
+    path = tmp_path / "timings.bin"
+    with path.open("wb") as stream:
+        stream.truncate(p.TOTAL_BUFFER_SIZE * 8)
+    raw = np.memmap(path, dtype="<i8", mode="r+")
+    core = 3
+    for name, count in (("AIC_GMM1_ISSUE", 2), ("AIC_GMM1_WAIT", 2), ("K31_ROUTED", 1)):
+        family = p.DYNAMIC_NAMES.index(name)
+        raw[p.N_TIMING_COUNTER + core * p.DYNAMIC_ITER_PER_CORE + family] = count
+        start = core * p.COUNTERS_PER_CORE + 2 * (len(p.FIXED_NAMES) + family * p.MAX_DYNAMIC_ITER)
+        raw[start : start + 2] = [1000, 3000]
+        if name == "AIC_GMM1_ISSUE":
+            raw[start + 2 : start + 4] = [4000, 9000]
+            off = p.TASK_METADATA_OFFSET + 2 * (core * len(p.DYNAMIC_NAMES) + family) * p.MAX_DYNAMIC_ITER
+            raw[off + 1] = (23 << 32) | 256
+            raw[off + 3] = (9 << 32) | 183
+    row = core_metrics(raw, core)
+    assert (row["group"], row["lane"]) == (1, "AIC")
+    assert row["AIC_GMM1_ISSUE_tiles"] == 2
+    assert row["AIC_GMM1_ISSUE_tile_rows"] == 439
+    assert row["AIC_GMM1_ISSUE_us"] == 7
+    assert row["AIC_GMM1_WAIT_us"] == 2
+    assert row["AIC_GMM2_ISSUE_tiles"] == 0
+    raw[p.N_TIMING_COUNTER + core * p.DYNAMIC_ITER_PER_CORE] = p.MAX_DYNAMIC_ITER + 1
+    with pytest.raises(ValueError, match="count"):
+        core_metrics(raw, core)
