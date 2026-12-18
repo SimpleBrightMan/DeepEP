@@ -37,7 +37,7 @@ public:
     // or add the full-width result in the routed Unpermute.
     __aicore__ inline void BindLatentShared(GM_ADDR input, GM_ADDR scale, GM_ADDR output, GM_ADDR scratch, bool project)
     {
-        balancePairs_ = project;
+        latentPrefill_ = project;
         this->sharedConfig_.tokenHiddenDim = LatentPrefill::Hidden;
         this->sharedConfig_.gmm1OutputDim = 2 * LatentPrefill::Shared;
         commonConfig_.sharedExpertNum = 0;
@@ -71,17 +71,29 @@ private:
     // 两层同向分核；执行、空任务判断与完成通知必须共用这个方向。
     static constexpr bool GMM2_REVERSE_BLOCKS = false;
 
-    // With two M tiles the swizzle assigns the full row group and the tail
-    // to adjacent logical cores. Both K3.1 projections have even N tile counts
-    // (24 and 14), so the rolling cursor alone never changes that parity.
-    // Rotate within a pair only. Physical flags and completion owners do not
-    // move: on an even core count each pair owns either both tiles or neither.
-    bool balancePairs_ = false;
+    bool latentPrefill_ = false;
+    // AIC and AIV0 execute the same logical job that AIV1 replays.
+    // Issued counters and the FIX channels always use physical core IDs.
+    template <bool Gmm2>
     __aicore__ inline BlockJobContext RoutedJob(uint32_t rows, uint64_t wave) const
     {
         auto job = gmmExecutionConfig_.blockJob;
-        if (balancePairs_ && rows > GMM1_TILE_M && rows < 2 * GMM1_TILE_M && job.totalJobs % 2U == 0U) {
+        if (!latentPrefill_) return job;
+        // A two-M slice assigns full and tail tiles to adjacent cores.
+        if (rows > GMM1_TILE_M && rows < 2 * GMM1_TILE_M && job.totalJobs % 2U == 0U) {
             job.jobIndex ^= static_cast<uint32_t>(wave & 1U);
+        }
+        if (job.totalJobs == 32U && mGroupsPerWave_ == 3U) {
+            if constexpr (!Gmm2) {
+                // 3 x 24 tiles advance the GMM1 cursor by 8. Once it wraps
+                // after four waves, exchange the two groups of eight in each
+                // half so split experts no longer give every full M to one group.
+                if (wave & 4U) job.jobIndex ^= 8U;
+            } else {
+                // 3 x 14 tiles advance by 10, wrapping after 16 waves.
+                // Exchange adjacent pairs on the next lap.
+                if (wave & 16U) job.jobIndex ^= 2U;
+            }
         }
         return job;
     }
@@ -137,6 +149,10 @@ private:
     __gm__ int32_t* activationReadyFlag_ = nullptr;
     bool activationPending_ = false;
     __aicore__ inline bool RetireActivation();
+    __aicore__ inline void RunLatentActivation(const GMMAddrInfo& addr, const AivTaskCursor& cursor, uint32_t rows);
+    // Post-GMM2 weighting leaves the weight slot above the activation slab unused.
+    static constexpr uint32_t READY_ONE_OFFSET = MegaMoeBase::ACTIVATION_UB.topkWeightOffsetBytes;
+    static_assert(READY_ONE_OFFSET + 32U <= Aiv1ResidentUbLayout::ActivationBytes);
     __aicore__ inline bool NextAivSlice(AivTaskCursor& cursor, AivTaskKind kind);
     __aicore__ inline bool TryRunReadyActivation(AivTaskCursor& cursor, int32_t& readySequence);
     __aicore__ inline bool TryRunReadyCombine(const AivTaskCursor& cursor);
@@ -178,7 +194,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm1
     int32_t& gmm1TileReadySequence, uint32_t gmm1TilesPerMGroup, uint64_t waveId)
 {
     uint32_t problemTileCount = GetMGroupCountForRows(slice.rowCount, GMM1_TILE_M) * gmm1TilesPerMGroup;
-    if (HandleWaveProblemWithoutWork(problemTileCount, gmmExecutionConfig_.blockJob, startBlockIdx)) {
+    const auto owner = RoutedJob<false>(slice.rowCount, waveId);
+    if (HandleWaveProblemWithoutWork(problemTileCount, owner, startBlockIdx)) {
         return;
     }
     UpdateMoeExpertGmm1GlobalBuffer<ActivationType, Weight1Type, ActivationQuantOutType, QuantScaleOutType,
@@ -201,9 +218,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm1
     }
     RunGmm1A8W4<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType, QuantScaleOutType, GMM1_TILE_M,
                 EPILOGUE_TILE_M, false, true, FuseGateUp>(
-        epilogueOp_, params_, sliceProblemShape, gmmAddrInfo, startBlockIdx, gmm1TileReadySequence,
-        RoutedJob(slice.rowCount, waveId), static_cast<uint32_t>(slice.globalRowStart), slice.expertIdx,
-        &gmm1CatlassContext_);
+        epilogueOp_, params_, sliceProblemShape, gmmAddrInfo, startBlockIdx, gmm1TileReadySequence, owner,
+        static_cast<uint32_t>(slice.globalRowStart), slice.expertIdx, &gmm1CatlassContext_);
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 0U) {
             timer_.EndSpan(OptimizedAscendTimer::AIV_GMM1_PROLOGUE);
@@ -315,13 +331,85 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextAiv
             return true;
         }
         cursor.tileCount = GetMGroupCountForRows(rows, GMM1_TILE_M) * gmm1N;
-        const auto owner = RoutedJob(rows, cursor.wave);
+        const auto owner = RoutedJob<false>(rows, cursor.wave);
         cursor.nextTile = (owner.jobIndex + job.totalJobs - cursor.startBlockIdx) % job.totalJobs;
         cursor.startBlockIdx = (cursor.startBlockIdx + cursor.tileCount) % job.totalJobs;
         if (cursor.nextTile < cursor.tileCount) {
             return true;
         }
     }
+}
+
+// K3.1 stores each [gate128, up128] pair together. Prefetch one 64-row
+// block while the other is in use. The existing activation UB credit covers
+// both compact MX stores before MTE2 overwrites a previous input.
+template <TemplateMegaMoeA8W4WaveTypeClass>
+__aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunLatentActivation(
+    const GMMAddrInfo& addr, const AivTaskCursor& cursor, uint32_t rows)
+{
+    constexpr uint32_t width = LatentPrefill::Intermediate;
+    constexpr uint32_t stride = width * 2U;
+    constexpr uint32_t tileN = GMM1_FUSED_TILE_N;
+    constexpr uint32_t tileRows = EPILOGUE_TILE_M;
+    constexpr uint32_t tileSize = tileRows * 2U * tileN;
+    static_assert(width % tileN == 0 && 2U * tileSize * sizeof(bfloat16_t) <= READY_ONE_OFFSET);
+    using Op = BlockEpilogueActivationMxQuant<ActivationQuantOutType, bfloat16_t, tileRows, 2U * tileN, false, true>;
+    const auto& w = params_.workspaceInfo;
+    const auto* t = params_.tilingData;
+    Op op;
+    op.Init({.yGmAddr = w.activationQuantDataPtr,
+             .yScaleGmAddr = w.activationQuantScalePtr,
+             .clampLimit = t->clampLimit,
+             .actMode = t->actMode,
+             .actSubMode = t->actSubMode,
+             .activationAlpha = t->activationAlpha,
+             .activationBeta = t->activationBeta});
+    const uint64_t first = cursor.slice.begin.globalTokenIndex;
+    op.UpdateGlobalAddr({first * width, first * (width / 32U), 0, 0, 0, 0});
+    op.UpdateNextProblem({rows, width, LatentPrefill::Routed, 0});
+    GmmKernel::BlockScheduler scheduler({rows, width, LatentPrefill::Routed},
+                                        GmmKernel::BlockScheduler::Params{Te::MakeCoord(
+                                            static_cast<int64_t>(GMM1_TILE_M), static_cast<int64_t>(tileN))});
+    auto coord = scheduler.GetBlockCoord(cursor.nextTile);
+    const uint32_t m = Get<M_VALUE>(coord), n = Get<N_VALUE>(coord);
+    const uint32_t height = Min(rows - m, GMM1_TILE_M);
+    {
+        OptimizedAscendTimerTileScope scope(addr.timer, OptimizedAscendTimer::AIV_SWIGLU_ISSUE, m, n, height, tileN);
+        GlobalTensor<bfloat16_t> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(addr.gmm1OutGlobal));
+        LocalTensor<bfloat16_t> slab(TPosition::VECCALC, 0U, 2U * tileSize);
+        auto load = [&](uint32_t offset, uint32_t slot) __aicore__ {
+            const uint32_t cnt = Min(height - offset, tileRows);
+            DataCopyPad(slab[slot * tileSize], gm[(m + offset) * stride + 2U * n],
+                        DataCopyExtParams{static_cast<uint16_t>(cnt), 2U * tileN * sizeof(bfloat16_t),
+                                          (stride - 2U * tileN) * sizeof(bfloat16_t), 0U, 0U},
+                        DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+            SetFlag<HardEvent::MTE2_V>(static_cast<TEventID>(slot));
+        };
+        SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID0>();
+        uint16_t slot = 0;
+        for (uint32_t row = 0; row < height; row += tileRows) {
+            Aiv1ActivationUb::Acquire();
+            if (row == 0U) load(row, slot);
+            if (row + tileRows < height) load(row + tileRows, slot ^ 1U);
+            WaitFlag<HardEvent::MTE2_V>(static_cast<TEventID>(slot));
+            const uint32_t cnt = Min(height - row, tileRows);
+            AscendC::SetCtrlSpr<60, 60>(0);
+            op({cnt, tileN, 0, 0}, {(m + row) * width + n, (m + row) * (width / 32U) + n / 32U, 0, 0, 0, 0}, slot,
+               true);
+            slot ^= 1U;
+        }
+    }
+    // Release() queued MTE3 -> V after the last MX data and scale stores.
+    // Return to MTE3 for exactly one ready increment per tile. The AIV1
+    // scalar can schedule other work without waiting on MTE3_S here.
+    SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID2>();
+    LocalTensor<int32_t> one(TPosition::VECCALC, READY_ONE_OFFSET, 8U);
+    GlobalTensor<int32_t> ready;
+    ready.SetGlobalBuffer(addr.activationToGmm2Flag + static_cast<uint64_t>(m / GMM1_TILE_M) * INT_CACHELINE);
+    AscendC::SetAtomicAdd<int32_t>();
+    DataCopyPad(ready, one, DataCopyExtParams{1U, sizeof(int32_t), 0U, 0U, 0U});
+    AscendC::SetAtomicNone();
 }
 
 // 只探测本核下一个GMM1 tile；异步模式的GM序号仅表示已提交，随后由MTE2等待真实FIX完成。
@@ -357,12 +445,16 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
         // issued探测成功才排入等待，避免抢占AIV1后阻止尚未提交任务所需的Dispatch。
         Gmm1AsyncCompletion::WaitConsumer(readySequence);
     }
-    activationReadyFlag_ = RunReadyGmm1ActivationTileA8W4<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
-                                                          QuantScaleOutType, GMM1_TILE_M, FuseGateUp>(
-        epilogueOp_, expertContext.problemShape, addr, gmmExecutionConfig_.blockJob, cursor.nextTile,
-        static_cast<uint32_t>(begin.globalTokenIndex), OptimizedAscendTimer::AIV_SWIGLU_ISSUE, true);
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<TEventID>(Aiv1AsyncEvents::ActivationDone));
-    activationPending_ = true;
+    if (latentPrefill_) {
+        RunLatentActivation(addr, cursor, rows);
+    } else {
+        activationReadyFlag_ = RunReadyGmm1ActivationTileA8W4<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
+                                                              QuantScaleOutType, GMM1_TILE_M, FuseGateUp>(
+            epilogueOp_, expertContext.problemShape, addr, gmmExecutionConfig_.blockJob, cursor.nextTile,
+            static_cast<uint32_t>(begin.globalTokenIndex), OptimizedAscendTimer::AIV_SWIGLU_ISSUE, true);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<TEventID>(Aiv1AsyncEvents::ActivationDone));
+        activationPending_ = true;
+    }
     timer_.ClearSlice();
     if constexpr (ASYNC_GMM1) {
         // 归还事件槽；输出GM独立寻址不复用，SwiGLU的读入/量化/写出均保持原依赖。
@@ -428,8 +520,9 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextGmm
         const uint32_t rows =
             static_cast<uint32_t>(cursor.slice.end.globalTokenIndex - cursor.slice.begin.globalTokenIndex);
         const uint32_t tiles = GetMGroupCountForRows(rows, GMM1_TILE_M) * nTiles;
+        const auto owner = RoutedJob<true>(rows, cursor.wave);
         const bool owns =
-            GetGmmFirstOwnedTile(job.jobIndex, job.totalJobs, cursor.startBlockIdx, GMM2_REVERSE_BLOCKS) < tiles;
+            GetGmmFirstOwnedTile(owner.jobIndex, job.totalJobs, cursor.startBlockIdx, GMM2_REVERSE_BLOCKS) < tiles;
         cursor.startBlockIdx = (cursor.startBlockIdx + tiles) % job.totalJobs;
         if (owns) return true;
     }
@@ -484,7 +577,17 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     if constexpr (ASYNC_GMM1) Gmm1AsyncCompletion::InitConsumer();
     // 一次初始化、逐块消费/归还，最后统一消费末个credit。初始化也覆盖零激活路径。
     Aiv1ActivationUb::Init();
+    if (latentPrefill_) {
+        // Immutable for the entire routed loop, including shared activation.
+        LocalTensor<int32_t> one(TPosition::VECCALC, READY_ONE_OFFSET, 8U);
+        one.SetValue(0, 1);
+        SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID0>();
+    }
     uint64_t dispatchWave = 0U;
+    // Shared Down starts only after the routed loop. Space out its Gate+Up
+    // activations so that the first routed waves get AIV1 and the UB first.
+    constexpr uint64_t sharedInterval = 3U;
+    uint64_t nextSharedWave = sharedInterval;
     bool preferCombine = false;
     while (hasActivation || activationPending_ || hasCombine || !shared.done || dispatchAsync_.pending ||
            dispatch.expertIdx < commonConfig_.moeExpertPerRank || hasCompletion) {
@@ -506,7 +609,10 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             }
             progressed = true;
         }
-        if (!shared.done && TryRunSharedExpertActivation(shared)) {
+        // A short or skewed rank must drain shared work even when no routed tile remains.
+        if (!shared.done && (!latentPrefill_ || !hasActivation || activation.wave >= nextSharedWave) &&
+            TryRunSharedExpertActivation(shared)) {
+            nextSharedWave = activation.wave + sharedInterval;
             progressed = true;
         }
         const bool hasDispatch = dispatchAsync_.pending || dispatch.expertIdx < commonConfig_.moeExpertPerRank;
@@ -569,11 +675,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm2
             const auto& job = gmmExecutionConfig_.blockJob;
             const uint32_t tiles = GetMGroupCountForRows(slice.rowCount, GMM1_TILE_M) *
                                    Ops::Base::CeilDiv(commonConfig_.tokenHiddenDim, uint32_t(L1_TILE_N));
+            const auto owner = RoutedJob<true>(slice.rowCount, waveId);
             const bool owns =
-                GetGmmFirstOwnedTile(job.jobIndex, job.totalJobs, startBlockIdx, GMM2_REVERSE_BLOCKS) < tiles;
+                GetGmmFirstOwnedTile(owner.jobIndex, job.totalJobs, startBlockIdx, GMM2_REVERSE_BLOCKS) < tiles;
             this->template RunGmm2CombineForExpert<FuseGateUp>(gmm2ExpertContext, slice, gmm2AddrInfo, startBlockIdx,
-                                                               gmm2WaveContext_, RoutedJob(slice.rowCount, waveId),
-                                                               GMM2_REVERSE_BLOCKS);
+                                                               gmm2WaveContext_, owner, GMM2_REVERSE_BLOCKS);
             if constexpr (g_coreType == AIC) {
                 if (owns) {
                     // FULL 排在本 slice 的全部 FIX 后、下一个 slice 的输出前；不排空到 Scalar。

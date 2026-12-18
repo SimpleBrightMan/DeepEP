@@ -129,6 +129,19 @@ def test_k31_tile_work_counts_and_wait_holes(tmp_path):
     assert row["AIC_GMM1_ISSUE_us"] == 7
     assert row["AIC_GMM1_WAIT_us"] == 2
     assert row["AIC_GMM2_ISSUE_tiles"] == 0
+    assert row["AIC_GMM_ISSUE_gap_us"] == 1
+    assert row["AIC_GMM_ISSUE_gaps_ge_3us"] == 0
+    assert core_metrics(raw, core + 1)["AIC_GMM_ISSUE_max_gap_us"] == 0
+    # GMM2 follows GMM1, skips an unwritten slot, and has an overlapping span.
+    family = p.DYNAMIC_NAMES.index("AIC_GMM2_ISSUE")
+    raw[p.N_TIMING_COUNTER + core * p.DYNAMIC_ITER_PER_CORE + family] = 4
+    start = core * p.COUNTERS_PER_CORE + 2 * (len(p.FIXED_NAMES) + family * p.MAX_DYNAMIC_ITER)
+    raw[start : start + 8] = [12000, 19000, 0, 0, 13000, 15000, 23000, 25000]
+    row = core_metrics(raw, core)
+    assert row["AIC_GMM_ISSUE_gap_us"] == 8
+    assert row["AIC_GMM_ISSUE_max_gap_us"] == 4
+    assert row["AIC_GMM_ISSUE_gaps_ge_3us"] == 2
+    assert row["AIC_GMM_ISSUE_gap_ge_3us_total_us"] == 7
     raw[p.N_TIMING_COUNTER + core * p.DYNAMIC_ITER_PER_CORE] = p.MAX_DYNAMIC_ITER + 1
     with pytest.raises(ValueError, match="count"):
         core_metrics(raw, core)

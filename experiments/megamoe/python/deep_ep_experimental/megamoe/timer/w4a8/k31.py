@@ -15,6 +15,7 @@ def core_metrics(raw, core):
     counters = core * layout.counters_per_core
     counts = layout.timing_counters + core * layout.dynamic_iter_per_core
     result = {"group": core // 3, "lane": ("AIC", "AIV0", "AIV1")[core % 3]}
+    issues = []
     for i, name in enumerate([*p.FIXED_NAMES, *layout.names]):
         family = i - len(p.FIXED_NAMES)
         count = 1 if family < 0 else int(raw[counts + family])
@@ -31,6 +32,18 @@ def core_metrics(raw, core):
             rows = np.asarray(raw[base + 1 : base + 2 * count : 2]) & 0xFFFFFFFF
             result[name + "_tiles"] = int(valid.sum())
             result[name + "_tile_rows"] = int(rows[valid].sum())
+            issues.append(pairs[valid])
+    # Both GEMMs share the Cube pipeline. Measure gaps in issue order on
+    # this core only. Poll waits can overlap these gaps. Neither metric
+    # measures Cube idle cycles or the execution time of a single tile.
+    spans = np.concatenate(issues)
+    spans = spans[spans[:, 0].argsort()]
+    gaps = np.maximum(0, spans[1:, 0] - np.maximum.accumulate(spans[:-1, 1])) / p.CYCLE_TO_US
+    long_gaps = gaps[gaps >= 3.0]
+    result["AIC_GMM_ISSUE_gap_us"] = float(gaps.sum())
+    result["AIC_GMM_ISSUE_max_gap_us"] = float(gaps.max(initial=0))
+    result["AIC_GMM_ISSUE_gaps_ge_3us"] = int(long_gaps.size)
+    result["AIC_GMM_ISSUE_gap_ge_3us_total_us"] = float(long_gaps.sum())
     return result
 
 

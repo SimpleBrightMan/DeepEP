@@ -181,10 +181,15 @@ torchrun --nproc-per-node 8 --master-port "$MASTER_PORT" \
 
 - `rank_<rank>_cores.csv` 每行对应一个 AIC、AIV0 或 AIV1。先按 rank 和 lane 分组，检查 `AIC_GMM1_ISSUE_tile_rows` 与 `AIC_GMM2_ISSUE_tile_rows`。每个 N tile 按有效 M 行数计一次，因此这两列反映各层的计算负载，不能当作唯一 token 数相加。
 - `K31_ROUTED_us` 覆盖路由阶段。AIC 的 `AIC_GMM1_WAIT_us` 记录等 Dispatch 数据就绪的时间，`AIC_GMM2_WAIT_us` 记录等激活就绪的时间。两者之和除以同一 AIC 的路由跨度可估算显式依赖等待占比。异步发射和执行可重叠，这个占比不能直接当作 Cube 空闲率。
+- `AIC_GMM_ISSUE_gap_us` 把同一物理核的 GMM1 和 GMM2 发射区间按时序合并，累计相邻区间之间的空档。首个任务之前和末个任务之后的时间不计入。`AIC_GMM_ISSUE_max_gap_us` 是最大空档，`AIC_GMM_ISSUE_gaps_ge_3us` 和 `AIC_GMM_ISSUE_gap_ge_3us_total_us` 记录至少 3 µs 的空档次数和累计时长。3 µs 仅用于筛查。空档和显式等待可能重叠，不能相加。比较时还要看最慢核的路由跨度、各核累计有效行数及关闭 Timer 后的整层耗时。
 - `K31_TAIL_JOIN_us` 覆盖共享 Down 与 RMSNorm 量化之后的本地汇合。`AIV_LATENT_UP_WAIT_us` 包含在 `AIV_LATENT_ADD_us` 中。AIV 等升维期间 AIC 仍可计算，不能将各核等待时间直接累加为端到端损失。
 - 运行 `python -m deep_ep_experimental.megamoe.timer.w4a8 k31-trace --ranks 0 --include-wait` 可把 rank 0 的二进制打点转成时间线。各卡时钟分别计时。
 
 两个 M 块的专家切片里，满块和尾块原本固定落在偶数核和奇数核。K3.1 融合路径在奇数 Wave 内交换相邻计算核的逻辑任务，同步调整 AIV1 的激活消费顺序。各物理核的完成标志、通信分工与专家输出地址保持不变。
+
+32 核每波 3 个 M 块时，GMM1 和 GMM2 每波分别分配 72 和 42 个任务，分配起点每 4 和 16 波回到原位。每次回到起点后，GMM1 交换相邻 8 核组，GMM2 交换相邻 2 核组。空任务检查、AIV0 权重准备和 AIV1 消费都使用相同的逻辑归属。FIX 事件与提交序号跟随物理核。
+
+AIV1 在两个 32 KiB 缓冲区交替预取同一行的 Gate 和 Up。量化数据与 scale 写回后，由 MTE3 对对应 M 块的就绪计数原子加一。每个路由激活 tile 不再等 `MTE3_S`。AIC 仍在读取输入前确认就绪。共享激活穿插于路由波次之间，路由任务耗尽后立即处理剩余共享激活。
 
 ### BF16 接口
 
